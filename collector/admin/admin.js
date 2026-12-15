@@ -485,51 +485,75 @@ function loadGsi() {
     s.src = "https://accounts.google.com/gsi/client";
     s.async = true;
     s.onload = () => resolve();
-    s.onerror = () => reject(new Error("Couldn't load Google sign-in."));
+    s.onerror = () => { s.remove(); reject(new Error("Couldn't load Google sign-in. Check your connection, and any blocker that stops accounts.google.com.")); };
     document.head.append(s);
   });
 }
 
+/** Shows progress in place of the Google button (and turns the tape's reels); "" ends it. */
+function signInBusy(msg) {
+  $("signin-busy").textContent = msg;
+  $("signin-view").setAttribute("aria-busy", String(!!msg));
+}
+
 async function createSession(credential) {
   $("signin-error").textContent = "";
-  const r = await fetch("/api/auth/session", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ credential }) });
-  if (!r.ok) {
+  signInBusy("Signing in…");
+  let error;
+  try {
+    const r = await fetch("/api/auth/session", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ credential }) });
+    if (r.ok) return signedIn((await r.json()).email);
     const body = await r.json().catch(() => ({}));
-    $("signin-error").textContent = body.error || `Sign-in failed (${r.status}).`;
-    signInShown = false;
-    showSignIn(); // a fresh nonce for the next attempt
-    return;
+    error = body.error || `Sign-in failed (${r.status}). Try again.`;
+    // The nonce cookie lasts 5 minutes, so a page left open longer is refused the first time.
+    if (/\((nonce|expired|issued at)\)/.test(error)) error = "This page was open too long. Sign in again.";
+  } catch {
+    error = "Couldn't reach the server. Check your connection and sign in again.";
   }
-  signedIn((await r.json()).email);
+  $("signin-error").textContent = error;
+  signInShown = false;
+  showSignIn(); // a fresh nonce for the next attempt
 }
 
 async function showSignIn() {
   if (signInShown) return;
   signInShown = true;
   $("app").hidden = true;
-  $("session").hidden = true;
+  $("topbar").hidden = true;
   $("signin-view").hidden = false;
+  $("signin-retry").hidden = true;
+  signInBusy("Loading Google sign-in…");
   try {
-    const cfg = await (await fetch("/api/auth/config", { credentials: "same-origin" })).json();
+    const res = await fetch("/api/auth/config", { credentials: "same-origin" }).catch(() => null);
+    if (!res?.ok) throw new Error("Couldn't reach the server. Check your connection.");
+    const cfg = await res.json();
     $("dev-signin").hidden = !cfg.dev;
     if (cfg.clientId) {
       await loadGsi();
       google.accounts.id.initialize({ client_id: cfg.clientId, nonce: cfg.nonce, callback: (r) => createSession(r.credential), auto_select: false });
+      signInBusy(""); // before rendering: the button's width is measured
       $("signin").replaceChildren();
-      google.accounts.id.renderButton($("signin"), { theme: "outline", size: "large", text: "signin_with" });
+      const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+      const width = Math.min(320, $("signin-view").querySelector(".lead").clientWidth);
+      google.accounts.id.renderButton($("signin"), { theme: dark ? "filled_black" : "outline", size: "large", text: "signin_with", locale: "en", width });
     } else if (!cfg.dev) {
       $("signin-error").textContent = "GOOGLE_CLIENT_ID is not set on the mixtape-admin Worker.";
     }
   } catch (err) {
     $("signin-error").textContent = err.message;
+    $("signin-retry").hidden = false;
+    signInShown = false;
   }
+  signInBusy("");
 }
 
 function signedIn(email) {
   signInShown = false;
+  signInBusy("");
+  $("signin-error").textContent = "";
   $("me").textContent = email;
   $("signin-view").hidden = true;
-  $("session").hidden = false;
+  $("topbar").hidden = false;
   $("app").hidden = false;
   render();
 }
@@ -549,6 +573,7 @@ $("from").value = day(new Date(Date.now() - 29 * 86400000));
 $("from").onchange = $("to").onchange = () => render();
 $("signout").onclick = signOut;
 $("dev-signin").onclick = () => createSession("");
+$("signin-retry").onclick = () => { $("signin-error").textContent = ""; showSignIn(); };
 for (const b of document.querySelectorAll("#tabs button")) b.onclick = () => go(b.dataset.tab);
 addEventListener("popstate", () => { fromUrl(); render(); });
 fromUrl();

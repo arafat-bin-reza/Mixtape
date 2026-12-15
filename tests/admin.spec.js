@@ -69,6 +69,7 @@ test("before sign-in only the Google button shows and no data is requested", asy
   await page.goto(PAGE);
   await expect(page.locator("#fake-google")).toBeVisible();
   await expect(page.locator("#app")).toBeHidden();
+  for (const id of ["#topbar", "#from", "#signout", "#signin-busy", "#signin-retry"]) await expect(page.locator(id)).toBeHidden();
   expect(await page.evaluate(() => window.__gsi.nonce)).toBe("nonce-1");
   expect(reports(calls)).toEqual([]);
 });
@@ -80,6 +81,26 @@ test("a refused account sees the not-an-admin message", async ({ page }) => {
   await expect(page.locator("#signin-error")).toHaveText("This Google account is not an admin.");
   await expect(page.locator("#app")).toBeHidden();
   expect(reports(calls)).toEqual([]);
+});
+
+test("a stale sign-in page explains itself and gets a fresh nonce", async ({ page }) => {
+  const { calls } = await stub(page);
+  await page.route("**/api/auth/session", (r) => r.fulfill({ status: 403, json: { error: "Sign-in refused (nonce)." } }));
+  await page.goto(PAGE);
+  await page.click("#fake-google");
+  await expect(page.locator("#signin-error")).toHaveText("This page was open too long. Sign in again.");
+  await expect(page.locator("#fake-google")).toBeVisible();
+  expect(calls.filter((c) => c.path === "auth/config")).toHaveLength(2);
+});
+
+test("when Google's script is blocked, Try again loads it", async ({ page }) => {
+  await stub(page);
+  await page.route("https://accounts.google.com/gsi/client", (r) => r.abort(), { times: 1 });
+  await page.goto(PAGE);
+  await expect(page.locator("#signin-error")).toContainText("Couldn't load Google sign-in");
+  await page.click("#signin-retry");
+  await expect(page.locator("#fake-google")).toBeVisible();
+  await expect(page.locator("#signin-error")).toBeEmpty();
 });
 
 test("sign-in posts the credential, then the overview renders its totals and chart", async ({ page }) => {

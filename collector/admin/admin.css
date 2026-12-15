@@ -1,6 +1,8 @@
 :root{--bg:#fff;--text:#1a1c24;--muted:#646a7a;--line:#e3e5ec;--tint:#f2f4f9;--accent:#3b5bdb;--bad:#c92a2a;color-scheme:light dark}
 @media (prefers-color-scheme:dark){:root{--bg:#121419;--text:#e6e8ef;--muted:#9aa0b0;--line:#2a2e3a;--tint:#1b1e26;--accent:#8aa0ff;--bad:#ff8787}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--text)}
 header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:12px 20px;border-bottom:1px solid var(--line)}
 header h1{font-size:1.1rem;margin:0}
@@ -12,8 +14,33 @@ button:hover{border-color:var(--accent)}
 button.danger{color:var(--bad)}
 input,select{border:1px solid var(--line);background:var(--bg);border-radius:6px;padding:4px 6px}
 section{padding:16px 20px}
-#signin-view{max-width:420px;margin:10vh auto;text-align:center}
-#signin{display:flex;justify-content:center;min-height:44px}
+#signin-view{display:grid;place-items:center;min-height:100vh;min-height:100dvh;padding:24px 16px;background:var(--tint)}
+.card{width:100%;max-width:400px;padding:32px;border:1px solid var(--line);border-radius:20px;background:var(--bg);text-align:center}
+.card h1{margin:24px 0 6px;font-size:1.6rem;line-height:1.2;letter-spacing:-.02em}
+.card p{margin:0}
+.card .lead{margin-bottom:24px;color:var(--muted);font-size:1rem;text-wrap:balance}
+.tape{display:block;width:200px;max-width:100%;margin:0 auto}
+.tape .shell{fill:#2b50f0}
+.tape .label{fill:#f7f8fb}
+.tape .rule{stroke:#cdd2de;stroke-width:3}
+.tape .stripe{fill:#8aa0ff}
+.tape .window,.tape .hole{fill:#12141c}
+.tape .foot{fill:#1f3cc0}
+.reel{fill:#f7f8fb;stroke:#12141c;stroke-width:4;transform-box:fill-box;transform-origin:center}
+#signin-view[aria-busy=true] .reel{animation:reel 1.6s linear infinite}
+@keyframes reel{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){#signin-view[aria-busy=true] .reel{animation:none}}
+/* color-scheme: in dark mode the browser would otherwise paint a white box behind Google's iframe. */
+#signin{display:flex;justify-content:center;min-height:44px;color-scheme:light}
+#signin:empty{display:none}
+#signin-view[aria-busy=true] #signin{display:none}
+/* Google's placeholder logo has no size of its own until Google's stylesheet arrives. */
+#signin svg{width:18px;height:18px}
+#signin-busy{color:var(--muted)}
+#signin-busy:not(:empty){min-height:44px;display:grid;place-items:center}
+.card .err:not(:empty){margin-top:16px;padding:10px 12px;border:1px solid currentColor;border-radius:10px}
+#signin-retry,#dev-signin{margin-top:12px;min-height:40px;padding:0 18px}
+.noscript{padding:20px;text-align:center}
 .err{color:var(--bad)}
 nav{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}
 nav button[aria-current=page]{background:var(--accent);border-color:var(--accent);color:var(--bg)}

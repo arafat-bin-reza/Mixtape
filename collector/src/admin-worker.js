@@ -24,7 +24,9 @@ const CSP = [
   "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'", "object-src 'none'",
 ].join("; ");
 const SECURITY = {
-  "Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+  // Google's button checks the page's origin through the Referer header and answers 400 without one, so "no-referrer"
+  // breaks sign-in. "strict-origin" sends the origin only, never the path or query (which can hold a visitor id).
+  "Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "strict-origin",
   "X-Robots-Tag": "noindex", "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
 };
 
