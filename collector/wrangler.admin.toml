@@ -8,7 +8,7 @@ workers_dev = true
 
 [vars]
 # The OAuth client id is public by design. Paste the "Web application" client id from the Google Cloud console here.
-GOOGLE_CLIENT_ID = ""
+GOOGLE_CLIENT_ID = "494591672400-aqm0bm84fa9657p4h99bak27e9rj96ra.apps.googleusercontent.com"
 
 # Secrets are never written here. Set them with:
 #   npx wrangler secret put ADMIN_EMAILS -c wrangler.admin.toml     (comma-separated Google addresses)
