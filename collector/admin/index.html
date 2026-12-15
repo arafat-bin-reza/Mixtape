@@ -10,53 +10,91 @@
 <script type="module" src="admin.js"></script>
 </head>
 <body>
-<header id="topbar" hidden>
-  <h1>Mixtape admin</h1>
-  <div id="session">
-    <label>From <input type="date" id="from"></label>
-    <label>To <input type="date" id="to"></label>
-    <span id="me"></span>
-    <button type="button" id="signout">Sign out</button>
-  </div>
-</header>
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-overview" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/></symbol>
+  <symbol id="i-visitors" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.8 3-6 6.5-6s5.9 2.2 6.5 6M16 4.8a3.5 3.5 0 0 1 0 6.4M18.5 14.6c1.7.9 2.7 2.7 3 5.4"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M2.5 12.5H7l3-8 4.5 15 3-7h4"/></symbol>
+  <symbol id="i-songs" viewBox="0 0 24 24"><path d="M9 18V5.5L20 3v12.5"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="15.5" r="3"/></symbol>
+  <symbol id="i-uploads" viewBox="0 0 24 24"><path d="M7 18.5a4.5 4.5 0 0 1-.6-9 6 6 0 0 1 11.5 1.3A3.9 3.9 0 0 1 17.5 18.5z"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 16v4h16v-4"/></symbol>
+  <symbol id="i-errors" viewBox="0 0 24 24"><path d="M12 3.5 22 20H2zM12 10v4.5M12 17.3v.2"/></symbol>
+  <symbol id="i-access" viewBox="0 0 24 24"><path d="M12 3l8 3v5.5c0 4.8-3.2 8-8 9.5-4.8-1.5-8-4.7-8-9.5V6zM8.5 12l2.5 2.5 4.5-5"/></symbol>
+  <symbol id="i-out" viewBox="0 0 24 24"><path d="M10 4H4v16h6M9 12h12M17 8l4 4-4 4"/></symbol>
+</svg>
 
 <main id="signin-view" hidden>
-  <div class="card">
+  <div class="poster">
     <svg class="tape" viewBox="0 0 320 196" aria-hidden="true">
-      <rect class="shell" x="2" y="2" width="316" height="192" rx="16"/>
-      <rect class="label" x="22" y="20" width="276" height="122" rx="8"/>
-      <path class="rule" d="M38 46h244"/>
-      <rect class="stripe" x="22" y="62" width="276" height="54"/>
-      <rect class="window" x="76" y="66" width="168" height="46" rx="23"/>
-      <g class="reel"><circle cx="104" cy="89" r="16"/><path d="M104 77v6M104 95v6M92 89h6M110 89h6"/></g>
-      <g class="reel"><circle cx="216" cy="89" r="16"/><path d="M216 77v6M216 95v6M204 89h6M222 89h6"/></g>
-      <path class="foot" d="M74 194l10-34h152l10 34"/>
-      <circle class="hole" cx="112" cy="178" r="5"/><circle class="hole" cx="208" cy="178" r="5"/>
+      <rect class="shell" width="320" height="196" rx="16"/>
+      <rect class="label" x="20" y="18" width="280" height="126" rx="8"/>
+      <text class="name" x="36" y="46">Mixtape</text>
+      <path class="rule" d="M36 54h248"/>
+      <path class="stripe" d="M20 66h280v54H20z"/>
+      <rect class="window" x="76" y="70" width="168" height="46" rx="23"/>
+      <g class="reel"><circle cx="104" cy="93" r="16"/><path d="M104 81v6M104 99v6M92 93h6M110 93h6"/></g>
+      <g class="reel"><circle cx="216" cy="93" r="16"/><path d="M216 81v6M216 99v6M204 93h6M222 93h6"/></g>
+      <path class="foot" d="M74 196l10-36h152l10 36"/>
+      <circle class="hole" cx="112" cy="180" r="5"/><circle class="hole" cx="208" cy="180" r="5"/>
     </svg>
-    <h1>Mixtape admin</h1>
-    <p class="lead">Sign in with an approved Google account to see listening activity and manage shared songs.</p>
-    <div id="signin"></div>
-    <button type="button" id="dev-signin" hidden>Sign in (local development)</button>
-    <p id="signin-busy" role="status"></p>
-    <p id="signin-error" class="err" role="alert"></p>
-    <button type="button" id="signin-retry" hidden>Try again</button>
+  </div>
+  <div class="signin-panel">
+    <div class="signin-form">
+      <h1>Mixtape admin</h1>
+      <p class="lead">See who is listening, what they play, and manage the songs everyone shares.</p>
+      <div id="signin"></div>
+      <button type="button" id="dev-signin" hidden>Sign in (local development)</button>
+      <p id="signin-busy" role="status"></p>
+      <p id="signin-error" class="err" role="alert"></p>
+      <button type="button" id="signin-retry" hidden>Try again</button>
+      <p class="hint">Only approved Google accounts can sign in. Every attempt is logged.</p>
+    </div>
   </div>
 </main>
 <noscript><p class="noscript">The admin console needs JavaScript.</p></noscript>
 
-<section id="app" hidden>
-  <nav id="tabs" aria-label="Sections">
-    <button type="button" data-tab="overview">Overview</button>
-    <button type="button" data-tab="visitors">Visitors</button>
-    <button type="button" data-tab="activity">Activity log</button>
-    <button type="button" data-tab="songs">Songs</button>
-    <button type="button" data-tab="uploads">Uploads</button>
-    <button type="button" data-tab="upload">Upload songs</button>
-    <button type="button" data-tab="errors">Errors</button>
-    <button type="button" data-tab="access">Admin access</button>
-  </nav>
-  <main id="view" aria-live="polite"></main>
-</section>
+<div id="app" hidden>
+  <aside id="sidebar">
+    <p class="brand"><img src="favicon.svg" alt="" width="32" height="32">Mixtape admin</p>
+    <nav id="tabs" aria-label="Sections">
+      <button type="button" data-tab="overview"><svg class="i"><use href="#i-overview"/></svg>Overview</button>
+      <button type="button" data-tab="visitors"><svg class="i"><use href="#i-visitors"/></svg>Visitors</button>
+      <button type="button" data-tab="activity"><svg class="i"><use href="#i-activity"/></svg>Activity log</button>
+      <hr>
+      <button type="button" data-tab="songs"><svg class="i"><use href="#i-songs"/></svg>Songs</button>
+      <button type="button" data-tab="uploads"><svg class="i"><use href="#i-uploads"/></svg>Uploads</button>
+      <button type="button" data-tab="upload"><svg class="i"><use href="#i-upload"/></svg>Upload songs</button>
+      <hr>
+      <button type="button" data-tab="errors"><svg class="i"><use href="#i-errors"/></svg>Errors</button>
+      <button type="button" data-tab="access"><svg class="i"><use href="#i-access"/></svg>Admin access</button>
+    </nav>
+    <div id="session">
+      <span id="me"></span>
+      <button type="button" id="signout"><svg class="i"><use href="#i-out"/></svg>Sign out</button>
+    </div>
+  </aside>
+  <div id="content">
+    <header id="topbar">
+      <h1 id="page-title">Overview</h1>
+      <div id="range" role="group" aria-label="Date range">
+        <div class="seg">
+          <button type="button" data-days="7">7 days</button>
+          <button type="button" data-days="30">30 days</button>
+          <button type="button" data-days="90">90 days</button>
+          <button type="button" data-days="0">All time</button>
+        </div>
+        <label>From <input type="date" id="from"></label>
+        <label>to <input type="date" id="to"></label>
+      </div>
+    </header>
+    <main id="view"></main>
+  </div>
+</div>
+
+<dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+  <h2 id="confirm-title"></h2>
+  <p id="confirm-text"></p>
+  <div class="actions"><button type="button" id="confirm-no">Cancel</button><button type="button" id="confirm-yes"></button></div>
+</dialog>
 <p id="status" role="status"></p>
 </body>
 </html>

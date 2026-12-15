@@ -62,7 +62,7 @@ function qs(extra = {}, { range = true } = {}) {
 
 // ---------- Formatting ----------
 
-const fmtTime = (ms) => (typeof ms === "number" ? new Date(ms).toLocaleString() : "");
+const fmtTime = (ms) => (typeof ms === "number" ? new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "");
 const utc = (ms) => (typeof ms === "number" ? new Date(ms).toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC") : "");
 function fmtDur(sec) {
   sec = Math.round(Number(sec) || 0);
@@ -74,67 +74,197 @@ const fmtBytes = (n) => (typeof n !== "number" ? "" : n >= 1048576 ? `${(n / 104
 const timeCell = (ms) => el("td", { title: utc(ms) }, fmtTime(ms));
 const detailOf = (row) => { try { return JSON.parse(row.detail || "{}") || {}; } catch { return {}; } };
 
+const num = (v) => (typeof v === "number" ? v.toLocaleString() : v ?? 0);
+const shortId = (id) => (String(id ?? "").length > 16 ? `${String(id).slice(0, 8)}…` : id ?? "");
+const regions = new Intl.DisplayNames(["en"], { type: "region" });
+const countryName = (c) => { try { return /^[A-Z]{2}$/.test(c || "") ? regions.of(c) : c || ""; } catch { return c; } };
+const PROVIDERS = { youtube: "YouTube", soundcloud: "SoundCloud", vimeo: "Vimeo", spotify: "Spotify", cloudinary: "Cloud upload", direct: "Direct link" };
+const providerName = (p) => PROVIDERS[p] || p || "";
+const TYPES = {
+  session_start: "Visit", track_add: "Song added", track_remove: "Song removed", play_start: "Play started",
+  play_end: "Play ended", play_error: "Play error", collection_item: "Collection item",
+};
+
+// ---------- Building blocks ----------
+
+const icon = (name) => svg("svg", { class: "i", "aria-hidden": "true" }, svg("use", { href: `#i-${name}` }));
+const tag = (label, kind) => el("span", { class: kind ? `tag ${kind}` : "tag" }, label);
+const twoLine = (main, sub, title) => el("td", { title }, el("b", {}, main), sub ? el("small", {}, sub) : null);
+const songCol = { key: "title", label: "song", fmt: (_, r) => twoLine(r.title || r.track_id || r.public_id || "", r.artist, [r.title, r.artist].filter(Boolean).join(" · ")) };
+const placeCol = { key: "country", label: "location", fmt: (_, r) => twoLine(r.city || countryName(r.country), r.city ? countryName(r.country) : "") };
+const deviceCol = { key: "browser", label: "device", fmt: (_, r) => twoLine(r.browser || "Unknown", [r.os, r.device_type].filter(Boolean).join(", ")) };
+const providerCol = { key: "provider", label: "source", fmt: providerName };
+const visitorLink = (v) => el("a", { href: `?tab=visitor&visitor=${encodeURIComponent(v)}`, title: v, onclick: (e) => { e.preventDefault(); e.stopPropagation(); go("visitor", { visitor: v }); } }, shortId(v));
+
+/** A titled surface. `note` is one line of explanation under the title. */
+function panel(title, { note, aside, pad } = {}, ...kids) {
+  return el("section", { class: "panel" },
+    title ? el("div", { class: "panel-head" }, el("h2", {}, title), aside, note ? el("p", { class: "note" }, note) : null) : null,
+    pad ? el("div", { class: "panel-body" }, kids) : kids);
+}
+
+/** Modal confirmation. Resolves to true only when the action button is pressed. */
+function ask(title, message, action) {
+  const d = $("confirm");
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = message;
+  $("confirm-yes").textContent = action.label;
+  $("confirm-yes").className = action.danger ? "primary danger" : "primary";
+  return new Promise((resolve) => {
+    let ok = false;
+    $("confirm-yes").onclick = () => { ok = true; d.close(); };
+    $("confirm-no").onclick = () => d.close();
+    d.onclose = () => resolve(ok);
+    d.showModal();
+    $("confirm-no").focus();
+  });
+}
+
+/** A button that runs an async action: disabled meanwhile, and a failure is reported instead of lost. */
+function actionButton(props, label, run) {
+  const b = el("button", { type: "button", ...props }, label);
+  b.onclick = async () => {
+    b.disabled = true;
+    try { await run(); }
+    catch (err) { if (!(err instanceof Unauthorized)) status(err.message || String(err)); }
+    finally { b.disabled = false; }
+  };
+  return b;
+}
+
 /**
- * cols: [{ key, label, fmt?(value,row) -> string|Node, num? }]. Without cols, every column except *_utc is shown.
+ * cols: [{ key, label, fmt?(value,row) -> string|Node, num? }].
  * Keys ending in _at are shown as local times with UTC in a tooltip.
  */
 function table(rows, cols, { onRow, empty = "Nothing in this range." } = {}) {
   if (!rows.length) return el("p", { class: "empty" }, empty);
-  cols ??= Object.keys(rows[0]).filter((k) => !k.endsWith("_utc") && k !== "detail").map((key) => ({ key }));
-  const head = el("tr", {}, cols.map((c) => el("th", {}, c.label ?? c.key.replace(/_/g, " "))));
+  const head = el("tr", {}, cols.map((c) => el("th", { class: c.num ? "num" : null, scope: "col" }, c.label ?? c.key.replace(/_/g, " "))));
   const body = rows.map((r) => {
     const tr = el("tr", { class: onRow ? "click" : null, tabindex: onRow ? 0 : null }, cols.map((c) => {
       const v = r[c.key];
       if (c.fmt) { const out = c.fmt(v, r); return out instanceof Node && out.tagName === "TD" ? out : el("td", { class: c.num ? "num" : null }, out ?? ""); }
       if (/_at$/.test(c.key) && typeof v === "number") return timeCell(v);
-      return el("td", { class: c.num || typeof v === "number" ? "num" : null, title: typeof v === "string" && v.length > 40 ? v : null }, v ?? "");
+      return el("td", { class: c.num ? "num" : null, title: typeof v === "string" && v.length > 30 ? v : null }, c.num ? num(v) : v ?? "");
     }));
-    if (onRow) { tr.onclick = () => onRow(r); tr.onkeydown = (e) => { if (e.key === "Enter") onRow(r); }; }
+    if (onRow) { tr.onclick = () => onRow(r); tr.onkeydown = (e) => { if (e.key === "Enter" && e.target === tr) onRow(r); }; }
     return tr;
   });
   return el("div", { class: "wrap" }, el("table", {}, el("thead", {}, head), el("tbody", {}, body)));
 }
 
-/** Daily line chart. series: [{ key, label, color }]. */
-function chart(rows, series) {
-  if (!rows.length) return el("p", { class: "empty" }, "No activity in this range.");
-  const W = 800, H = 220, L = 40, R = 10, T = 10, B = 24;
-  const max = Math.max(1, ...rows.flatMap((r) => series.map((s) => Number(r[s.key]) || 0)));
-  const x = (i) => L + (rows.length === 1 ? (W - L - R) / 2 : (i * (W - L - R)) / (rows.length - 1));
-  const y = (v) => T + (H - T - B) * (1 - v / max);
-  const g = svg("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Daily ${series.map((s) => s.label).join(" and ")}` });
-  for (const v of [0, max / 2, max]) {
-    g.append(svg("line", { class: "grid", x1: L, x2: W - R, y1: y(v), y2: y(v) }));
-    g.append(svg("text", { x: L - 4, y: y(v) + 3, "text-anchor": "end" }, String(Math.round(v))));
-  }
-  g.append(svg("text", { x: L, y: H - 6 }, rows[0].day));
-  if (rows.length > 1) g.append(svg("text", { x: W - R, y: H - 6, "text-anchor": "end" }, rows[rows.length - 1].day));
-  for (const s of series) {
-    const pts = rows.map((r, i) => `${x(i)},${y(Number(r[s.key]) || 0)}`).join(" ");
-    g.append(svg("polyline", { points: pts, fill: "none", stroke: s.color, "stroke-width": 2 }));
-    rows.forEach((r, i) => {
-      const dot = svg("circle", { cx: x(i), cy: y(Number(r[s.key]) || 0), r: 2.5, fill: s.color });
-      dot.append(svg("title", {}, `${r.day}: ${r[s.key] ?? 0} ${s.label}`));
-      g.append(dot);
-    });
-  }
-  const legend = el("div", { class: "legend" }, series.map((s) => { const i = el("i"); i.style.background = s.color; return el("span", {}, i, s.label); }));
-  return el("div", {}, g, legend);
+/** Ranked horizontal bars. Every row prints its name and value, so the bar is only the comparison. */
+function bars(rows, { label, value, unit }) {
+  if (!rows.length) return el("p", { class: "note" }, "Nothing in this range.");
+  const max = Math.max(1, ...rows.map((r) => Number(r[value]) || 0));
+  return el("ul", { class: "bars" }, rows.slice(0, 8).map((r) => el("li", { title: `${label(r)}: ${num(r[value])} ${unit}` },
+    el("span", {}, label(r)), el("b", {}, num(r[value])),
+    svg("svg", { "aria-hidden": "true" }, svg("rect", { width: `${(100 * (Number(r[value]) || 0)) / max}%`, height: 8, rx: 2 })))));
 }
+
+/** The query leaves out days with no activity; a time axis needs them, as zeros. */
+function fillDays(rows) {
+  const DAY = 86400000, at = (d) => Date.parse(`${d}T00:00:00Z`), byDay = new Map(rows.map((r) => [r.day, r]));
+  const first = rows[0].day, last = rows[rows.length - 1].day;
+  const from = $("from").value && $("from").value < first ? $("from").value : first, to = $("to").value > last ? $("to").value : last;
+  const out = [];
+  for (let t = Math.max(at(from), at(to) - 4000 * DAY); t <= at(to); t += DAY) {
+    const day = new Date(t).toISOString().slice(0, 10);
+    out.push(byDay.get(day) || { day });
+  }
+  return out;
+}
+const dayLabel = (d) => new Date(`${d}T00:00:00Z`).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+
+/** A whole-number step giving at most four intervals. */
+function niceStep(max) {
+  const raw = Math.max(1, max / 4), p = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 5, 10].map((m) => m * p).find((s) => s >= raw);
+}
+
+/**
+ * Daily line chart with a crosshair readout (pointer, or arrow keys when focused) and the same data as a table.
+ * series: [{ key, label, cls? }]; the first is drawn in --s1 and the second in --s2 unless `cls` says otherwise.
+ */
+function chart(data, series) {
+  if (!data.length) return el("p", { class: "note" }, "No activity in this range.");
+  const rows = fillDays(data), n = rows.length, val = (r, s) => Number(r[s.key]) || 0, cls = (s, i) => s.cls || `s${i + 1}`;
+  const top = Math.max(1, ...rows.flatMap((r) => series.map((s) => val(r, s)))), step = niceStep(top), max = Math.ceil(top / step) * step;
+  const H = 240, L = 44, R = 14, T = 12, B = 28;
+  const g = svg("svg", { class: "chart", role: "img", tabindex: 0, "aria-label": `Daily ${series.map((s) => s.label).join(" and ")}. Use the arrow keys to read each day.` });
+  const holder = el("div", { class: "plot" }, g);
+  let W = 0, at = null, over = null;
+  const x = (i) => L + (n === 1 ? (W - L - R) / 2 : (i * (W - L - R)) / (n - 1));
+  const y = (v) => T + (H - T - B) * (1 - v / max);
+
+  function draw() {
+    g.replaceChildren();
+    g.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    for (let v = 0; v <= max; v += step) {
+      g.append(svg("line", { class: "grid", x1: L, x2: W - R, y1: y(v), y2: y(v) }), svg("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }, num(v)));
+    }
+    g.append(svg("text", { x: n === 1 ? x(0) : L, y: H - 6, "text-anchor": n === 1 ? "middle" : "start" }, dayLabel(rows[0].day)));
+    if (n > 1) g.append(svg("text", { x: W - R, y: H - 6, "text-anchor": "end" }, dayLabel(rows[n - 1].day)));
+    series.forEach((s, i) => {
+      const pts = rows.map((r, k) => `${x(k)},${y(val(r, s))}`);
+      if (n > 1) g.append(svg("path", { class: `area ${cls(s, i)}`, d: `M${x(0)},${y(0)}L${pts.join("L")}L${x(n - 1)},${y(0)}Z` }));
+      g.append(svg("polyline", { class: `line ${cls(s, i)}`, points: pts.join(" ") }),
+        svg("circle", { class: `dot ${cls(s, i)}`, cx: x(n - 1), cy: y(val(rows[n - 1], s)), r: 5 }));
+    });
+    over = svg("g");
+    g.append(over);
+    if (at != null) show(at);
+  }
+
+  function show(i) {
+    if (!over) return;
+    at = Math.max(0, Math.min(n - 1, i));
+    const r = rows[at], px = x(at), w = 168, h = 34 + series.length * 20;
+    const tip = svg("g", { class: "tip", transform: `translate(${px + 12 + w > W ? Math.max(0, px - 12 - w) : px + 12} ${T})` },
+      svg("rect", { width: w, height: h, rx: 8 }), svg("text", { x: 12, y: 20 }, dayLabel(r.day)));
+    series.forEach((s, k) => {
+      const ty = 41 + k * 20;
+      tip.append(svg("path", { class: cls(s, k), d: `M12 ${ty - 4}h12` }), svg("text", { x: 32, y: ty }, svg("tspan", { class: "v" }, num(val(r, s))), ` ${s.label}`));
+    });
+    over.replaceChildren(svg("line", { class: "cross", x1: px, x2: px, y1: T, y2: H - B }),
+      ...series.map((s, k) => svg("circle", { class: `dot ${cls(s, k)}`, cx: px, cy: y(val(r, s)), r: 5 })), tip);
+    g.setAttribute("aria-label", `${dayLabel(r.day)}: ${series.map((s) => `${val(r, s)} ${s.label}`).join(", ")}`);
+  }
+  const hide = () => { at = null; over?.replaceChildren(); };
+  g.onpointermove = g.onpointerdown = (e) => {
+    const b = g.getBoundingClientRect();
+    show(n === 1 ? 0 : Math.round(((e.clientX - b.left - L) / (W - L - R)) * (n - 1)));
+  };
+  g.onpointerleave = g.onblur = hide;
+  g.onkeydown = (e) => {
+    const to = { ArrowLeft: (at ?? n) - 1, ArrowRight: (at ?? -1) + 1, Home: 0, End: n - 1 }[e.key];
+    if (e.key === "Escape") hide();
+    else if (to != null) { e.preventDefault(); show(to); }
+  };
+  new ResizeObserver(([entry]) => { const w = Math.round(entry.contentRect.width); if (w && w !== W) { W = w; draw(); } }).observe(holder);
+
+  return el("div", {}, holder,
+    el("details", {}, el("summary", {}, "Show as a table"),
+      table([...rows].reverse(), [{ key: "day", fmt: dayLabel }, ...series.map((s) => ({ key: s.key, label: s.label, num: true }))])));
+}
+const legend = (series) => el("div", { class: "legend" }, series.map((s, i) => el("span", {}, el("i", { class: s.cls || `s${i + 1}` }), s.label)));
 
 // ---------- Navigation ----------
 
-let tab = "overview", params = {};
+let tab = "overview", params = {}, shown = null;
+const TITLES = { overview: "Overview", visitors: "Visitors", visitor: "Visitor", activity: "Activity log", songs: "Songs", uploads: "Uploads", upload: "Upload songs", errors: "Errors", access: "Admin access" };
+const NO_RANGE = new Set(["visitor", "upload", "access"]); // these ignore the date range, so its controls are hidden
 
 function go(name, p = {}, push = true) {
-  tab = name; params = p;
-  if (push) history.pushState(null, "", `?${new URLSearchParams({ tab: name, ...p })}`);
+  tab = name;
+  params = Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined && v !== null && v !== ""));
+  if (push) history.pushState(null, "", `?${new URLSearchParams({ tab: name, ...params })}`);
   render();
 }
 
 function fromUrl() {
   const q = new URLSearchParams(location.search);
   tab = q.get("visitor") ? "visitor" : q.get("tab") || "overview";
+  if (!Object.hasOwn(TABS, tab) || (tab === "visitor" && !q.get("visitor"))) tab = "overview";
   params = Object.fromEntries([...q].filter(([k]) => k !== "tab"));
 }
 
@@ -144,22 +274,32 @@ async function render() {
   for (const b of document.querySelectorAll("#tabs button")) {
     const current = b.dataset.tab === tab || (tab === "visitor" && b.dataset.tab === "visitors");
     current ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current");
+    if (current) b.parentElement.scrollLeft = b.offsetLeft - 16; // the nav is a scrolling row on small screens
   }
+  $("page-title").textContent = TITLES[tab];
+  document.title = `${TITLES[tab]} · Mixtape admin`;
+  $("range").hidden = NO_RANGE.has(tab);
   const view = $("view");
-  view.replaceChildren(el("p", { class: "loading" }, "Loading…"));
-  const out = el("div");
+  view.setAttribute("aria-busy", "true");
+  // Reloading the same page (new dates, sort, filter) keeps the old content, dimmed, until the new one is ready.
+  if (shown !== tab) { view.replaceChildren(el("p", { class: "loading" }, "Loading…")); scrollTo(0, 0); }
+  shown = tab;
+  const out = el("div", { class: "stack" });
   try {
-    await (TABS[tab] || TABS.overview)(out);
+    await TABS[tab](out);
     if (seq === renderSeq) view.replaceChildren(out);
   } catch (err) {
     if (err instanceof Unauthorized || seq !== renderSeq) return;
-    view.replaceChildren(el("p", { class: "err" }, err.message || String(err)));
+    view.replaceChildren(panel(null, {}, el("p", { class: "empty err", role: "alert" }, err.message || String(err))));
   }
+  if (seq === renderSeq) view.setAttribute("aria-busy", "false");
 }
 
 // ---------- Tabs ----------
 
 const TABS = {};
+
+const tile = (value, label, onclick) => el(onclick ? "button" : "div", { type: onclick ? "button" : null, class: "tile", "data-stat": label, ...(onclick && { onclick }) }, el("b", {}, num(value)), el("span", {}, label));
 
 TABS.overview = async (out) => {
   const [[t = {}], daily, top, longest, ...breakdowns] = await Promise.all([
@@ -169,27 +309,32 @@ TABS.overview = async (out) => {
     api(`report/top?${qs({ sort: "listened", limit: 10 })}`),
     ...["provider", "country", "device_type", "browser"].map((by) => api(`report/breakdown?${qs({ by })}`)),
   ]);
-  const tile = (value, label, target, p) => el("button", { type: "button", class: "tile", "data-stat": label, onclick: () => go(target, p) }, el("b", {}, value ?? 0), el("span", {}, label));
+  const stat = (value, label, target, p) => tile(value, label, () => go(target, p));
+  const series = [{ key: "visitors", label: "visitors" }, { key: "plays", label: "plays" }];
+  const songCols = (key, label, fmt) => [songCol, { key, label, num: true, fmt }];
+  const toSong = (r) => go("songs", { track: r.track_id });
+  const allTime = "All-time totals for songs last active in these dates.";
+  const named = (fn) => (r) => (r.value === "unknown" ? "Unknown" : fn(r.value));
+  const cap = named((s) => s.charAt(0).toUpperCase() + s.slice(1));
   out.append(
     el("div", { class: "tiles", id: "totals" },
-      tile(t.visitors, "visitors", "visitors"),
-      tile(t.new_visitors, "new visitors", "visitors", { sort: "first_seen" }),
-      tile(t.sessions, "sessions", "visitors", { sort: "sessions" }),
-      tile(t.plays, "plays", "activity", { type: "play_start" }),
-      tile(t.listening_hours, "listening hours", "songs", { sort: "listened" }),
-      tile(t.songs_added, "songs added", "activity", { type: "track_add" }),
-      tile(t.uploads, "uploads", "uploads"),
-      tile(t.play_errors, "play errors", "errors")),
-    el("h2", {}, "Visitors and plays per day"),
-    chart(daily, [{ key: "visitors", label: "visitors", color: "#3b5bdb" }, { key: "plays", label: "plays", color: "#e8590c" }]),
-  );
-  const songCols = (key, label, fmt) => [{ key: "title" }, { key: "artist" }, { key, label, num: true, fmt }];
-  const toSong = (r) => go("songs", { track: r.track_id });
-  out.append(el("div", { class: "grid2" },
-    el("section", {}, el("h2", {}, "Top songs by plays"), table(top, songCols("play_count", "plays"), { onRow: toSong })),
-    el("section", {}, el("h2", {}, "Top songs by listening time"), table(longest, songCols("listened_sec", "listened", fmtDur), { onRow: toSong }))));
-  const names = ["Provider (plays)", "Country", "Device type", "Browser"];
-  out.append(el("div", { class: "grid2" }, breakdowns.map((rows, i) => el("section", {}, el("h2", {}, names[i]), table(rows)))));
+      stat(t.visitors, "visitors", "visitors"),
+      stat(t.plays, "plays", "activity", { type: "play_start" }),
+      stat(t.listening_hours, "listening hours", "songs", { sort: "listened" }),
+      stat(t.sessions, "sessions", "visitors", { sort: "sessions" }),
+      stat(t.new_visitors, "new visitors", "visitors", { sort: "first_seen" }),
+      stat(t.songs_added, "songs added", "activity", { type: "track_add" }),
+      stat(t.uploads, "uploads", "uploads"),
+      stat(t.play_errors, "play errors", "errors")),
+    panel("Visitors and plays per day", { pad: true, aside: daily.length ? legend(series) : null }, chart(daily, series)),
+    el("div", { class: "grid2" },
+      panel("Top songs by plays", { note: allTime }, table(top, songCols("play_count", "plays"), { onRow: toSong })),
+      panel("Top songs by listening time", { note: allTime }, table(longest, songCols("listened_sec", "listened", fmtDur), { onRow: toSong }))),
+    el("div", { class: "grid2" },
+      panel("Plays by source", { pad: true }, bars(breakdowns[0], { label: (r) => (r.value === "unknown" ? "Bundled or device songs" : providerName(r.value)), value: "plays", unit: "plays" })),
+      panel("Visitors by country", { pad: true }, bars(breakdowns[1], { label: named(countryName), value: "visitors", unit: "visitors" })),
+      panel("Visitors by device", { pad: true }, bars(breakdowns[2], { label: cap, value: "visitors", unit: "visitors" })),
+      panel("Visitors by browser", { pad: true }, bars(breakdowns[3], { label: cap, value: "visitors", unit: "visitors" }))));
 };
 
 TABS.visitors = async (out) => {
@@ -199,16 +344,17 @@ TABS.visitors = async (out) => {
     [["last_seen", "Last seen"], ["first_seen", "First seen"], ["sessions", "Sessions"], ["listened", "Listening time"], ["added", "Songs added"]]
       .map(([v, l]) => el("option", { value: v, selected: v === sort }, l)));
   out.append(
-    el("div", { class: "filters" }, el("label", {}, "Sort by", select)),
-    table(rows, [
-      { key: "visitor_id", label: "visitor" }, { key: "first_seen_at", label: "first seen" }, { key: "last_seen_at", label: "last seen" },
-      { key: "sessions", num: true }, { key: "listened_sec", label: "listened", fmt: fmtDur, num: true }, { key: "songs_added", label: "songs added", num: true },
-      { key: "country" }, { key: "city" }, { key: "browser" }, { key: "os" }, { key: "device_type", label: "device" }, { key: "ips", num: true },
-    ], { onRow: (r) => go("visitor", { visitor: r.visitor_id }) }),
-    el("div", { class: "pager" },
-      el("button", { type: "button", disabled: offset === 0, onclick: () => go("visitors", { ...params, offset: Math.max(0, offset - PAGE) }) }, "Previous"),
-      el("span", {}, `${offset + 1}–${offset + rows.length}`),
-      el("button", { type: "button", disabled: rows.length < PAGE, onclick: () => go("visitors", { ...params, offset: offset + PAGE }) }, "Next")),
+    el("div", { class: "filters" }, el("label", { class: "sort" }, "Sort by", select)),
+    panel(null, {},
+      table(rows, [
+        { key: "visitor_id", label: "visitor", fmt: (v) => twoLine(shortId(v), "", v) }, placeCol, deviceCol,
+        { key: "sessions", num: true }, { key: "listened_sec", label: "listened", fmt: fmtDur, num: true }, { key: "songs_added", label: "songs added", num: true },
+        { key: "ips", label: "IPs", num: true }, { key: "last_seen_at", label: "last seen" }, { key: "first_seen_at", label: "first seen" },
+      ], { onRow: (r) => go("visitor", { visitor: r.visitor_id }), empty: offset ? "No more visitors." : "No visitors in this range." }),
+      offset || rows.length >= PAGE ? el("div", { class: "pager" },
+        el("button", { type: "button", disabled: offset === 0, onclick: () => go("visitors", { ...params, offset: Math.max(0, offset - PAGE) }) }, "Previous"),
+        rows.length ? el("span", {}, `${offset + 1} to ${offset + rows.length}`) : null,
+        el("button", { type: "button", disabled: rows.length < PAGE, onclick: () => go("visitors", { ...params, offset: offset + PAGE }) }, "Next")) : null),
   );
 };
 
@@ -229,77 +375,84 @@ function describeEvent(e) {
 TABS.visitor = async (out) => {
   const id = params.visitor;
   const [[p], events] = await Promise.all([api(`report/visitor?${qs({ visitor: id }, { range: false })}`), api(`report/timeline?${qs({ visitor: id, limit: 5000 }, { range: false })}`)]);
-  out.append(el("p", {}, el("button", { type: "button", onclick: () => go("visitors") }, "← Visitors")));
-  if (!p) { out.append(el("p", { class: "empty" }, "No data for this visitor.")); return; }
-  const row = (k, v) => [el("dt", {}, k), el("dd", {}, v ?? "")];
-  out.append(
-    el("h2", {}, `Visitor ${id}`),
-    el("dl", { class: "profile", id: "profile" },
-      row("First seen", el("span", { title: utc(p.first_seen_at) }, fmtTime(p.first_seen_at))),
-      row("Last seen", el("span", { title: utc(p.last_seen_at) }, fmtTime(p.last_seen_at))),
-      row("Sessions", p.sessions), row("Events", p.events), row("Plays", p.plays), row("Listening time", fmtDur(p.listened_sec)),
-      row("Songs added", p.songs_added), row("Play errors", p.play_errors), row("IP addresses", p.ips), row("Locations", p.locations),
-      row("Devices", p.devices), row("Top songs", p.top_songs)),
-  );
-  const erase = el("button", { type: "button", class: "danger", id: "erase", onclick: async () => {
-    if (!confirm(`Erase visitor ${id}? This permanently deletes ${p.sessions} sessions and ${p.events} events.`)) return;
+  const back = el("button", { type: "button", onclick: () => go("visitors") }, "← All visitors");
+  if (!p) { out.append(el("div", { class: "bar" }, back), panel(null, {}, el("p", { class: "empty" }, "No data for this visitor."))); return; }
+  const erase = actionButton({ class: "danger", id: "erase" }, "Erase this visitor", async () => {
+    if (!await ask("Erase this visitor?", `This permanently deletes ${p.sessions} sessions and ${p.events} events for ${id}.`, { label: "Erase visitor", danger: true })) return;
     const r = await api(`visitors/${encodeURIComponent(id)}`, { method: "DELETE" });
     status(`Erased ${r.events} events and ${r.sessions} sessions.`);
     go("visitors");
-  } }, "Erase this visitor");
-  out.append(el("div", { class: "actions" },
-    el("a", { href: `/api/report/timeline?${qs({ visitor: id, limit: 5000, format: "csv" }, { range: false })}`, download: "" }, "Download events (CSV)"), erase));
+  });
+  const row = (k, v) => [el("dt", {}, k), el("dd", {}, v || "None")];
+  const list = (v) => String(v || "").split(",").map((s) => s.trim()).filter(Boolean).join(", ");
+  out.append(
+    el("div", { class: "bar" }, back, el("div", { class: "actions" },
+      el("a", { class: "button", href: `/api/report/timeline?${qs({ visitor: id, limit: 5000, format: "csv" }, { range: false })}`, download: "" }, "Download events (CSV)"), erase)),
+    el("div", { class: "tiles" },
+      tile(p.sessions, "sessions"), tile(p.plays, "plays"), tile(fmtDur(p.listened_sec), "listening time"), tile(p.songs_added, "songs added")),
+    panel("Details", { pad: true }, el("dl", { class: "profile", id: "profile" },
+      row("Visitor id", id),
+      row("First seen", el("span", { title: utc(p.first_seen_at) }, fmtTime(p.first_seen_at))),
+      row("Last seen", el("span", { title: utc(p.last_seen_at) }, fmtTime(p.last_seen_at))),
+      row("Devices", list(p.devices)), row("Locations", list(p.locations)), row("IP addresses", list(p.ips)),
+      row("Top songs", p.top_songs), row("Events", num(p.events)), row("Play errors", num(p.play_errors)))),
+  );
 
   const sessions = new Map();
   for (const e of events) {
     if (!sessions.has(e.session_id)) sessions.set(e.session_id, { first: e, events: [] });
     sessions.get(e.session_id).events.push(e);
   }
-  out.append(el("h2", {}, "Timeline"));
-  for (const { first: s, events: list } of sessions.values()) {
-    const where = [s.city, s.country].filter(Boolean).join(", ");
+  out.append(el("h2", {}, "Visits, newest first"));
+  for (const { first: s, events: items } of sessions.values()) {
+    const where = [s.city, countryName(s.country)].filter(Boolean).join(", ");
     const device = [s.browser, s.os && `on ${s.os}`, s.device_type && `(${s.device_type})`, s.device_model].filter(Boolean).join(" ");
-    out.append(el("article", { class: "session", "data-session": s.session_id },
-      el("h3", { title: utc(s.session_started_at) }, `${fmtTime(s.session_started_at)} · ${device || "unknown device"} · ${where || "unknown location"} · ${s.ip}`),
-      el("ol", {}, list.map((e) => el("li", {}, el("small", { title: utc(e.received_at) }, new Date(e.received_at).toLocaleTimeString()), " ", describeEvent(e))))));
+    out.append(el("article", { class: "panel session", "data-session": s.session_id },
+      el("div", { class: "panel-head" },
+        el("h3", { title: utc(s.session_started_at) }, fmtTime(s.session_started_at)),
+        el("span", {}, device || "Unknown device"), el("span", {}, where || "Unknown location"), el("span", {}, s.ip)),
+      el("ol", {}, items.map((e) => el("li", { class: e.type === "play_error" ? "bad" : null },
+        el("small", { title: utc(e.received_at) }, new Date(e.received_at).toLocaleTimeString()), el("span", {}, describeEvent(e)))))));
   }
 };
-
-const TYPES = ["", "session_start", "track_add", "track_remove", "play_start", "play_end", "play_error", "collection_item"];
 
 TABS.activity = async (out) => {
   const f = { type: params.type || "", provider: params.provider || "", ip: params.ip || "", visitor: params.visitor_filter || "", track: params.track || "", q: params.q || "" };
   const input = (name, label) => el("label", {}, label, el("input", { name, value: f[name] }));
+  const pick = (name, label, options) => el("label", {}, label, el("select", { name },
+    [["", "Any"], ...Object.entries(options)].map(([v, l]) => el("option", { value: v, selected: v === f[name] }, l))));
   const form = el("form", { class: "filters", id: "activity-filters" },
-    el("label", {}, "Type", el("select", { name: "type" }, TYPES.map((t) => el("option", { value: t, selected: t === f.type }, t || "any")))),
-    input("provider", "Provider"), input("ip", "IP"), input("visitor", "Visitor"), input("track", "Track id"), input("q", "Title or artist"),
-    el("button", { type: "submit" }, "Apply"));
+    input("q", "Title or artist"), pick("type", "Event", TYPES), pick("provider", "Source", PROVIDERS),
+    input("visitor", "Visitor id"), input("track", "Track id"), input("ip", "IP address"),
+    el("button", { type: "submit", class: "primary" }, "Apply filters"),
+    Object.values(f).some(Boolean) ? el("button", { type: "button", onclick: () => go("activity") }, "Clear") : null);
   form.onsubmit = (e) => {
     e.preventDefault();
     const v = Object.fromEntries(new FormData(form));
-    go("activity", { type: v.type, provider: v.provider, ip: v.ip, visitor_filter: v.visitor, track: v.track, q: v.q });
+    go("activity", { type: v.type, provider: v.provider, ip: v.ip.trim(), visitor_filter: v.visitor.trim(), track: v.track.trim(), q: v.q.trim() });
   };
-  const filters = { ...f };
   const cols = [
-    { key: "received_at", label: "time" }, { key: "type" }, { key: "title" }, { key: "artist" }, { key: "provider" },
-    { key: "listened_sec", label: "listened", fmt: (v) => (v == null ? "" : fmtDur(v)), num: true }, { key: "reason" }, { key: "message" },
-    { key: "visitor_id", label: "visitor", fmt: (v) => el("td", {}, el("a", { href: `?tab=visitor&visitor=${encodeURIComponent(v)}`, onclick: (e) => { e.preventDefault(); go("visitor", { visitor: v }); } }, v)) },
-    { key: "ip" },
+    { key: "received_at", label: "time" },
+    { key: "type", label: "event", fmt: (v) => tag(TYPES[v] || v, v === "play_error" ? "bad" : null) },
+    { ...songCol, fmt: (v, r) => (r.type === "session_start" ? "" : songCol.fmt(v, r)) }, providerCol,
+    { key: "listened_sec", label: "listened", fmt: (v) => (v == null ? "" : fmtDur(v)), num: true },
+    { key: "reason", label: "result", fmt: (_, r) => { const s = r.message || r.reason || ""; return el("td", { title: s || null }, s); } },
+    { key: "visitor_id", label: "visitor", fmt: visitorLink },
+    { key: "ip", label: "IP" },
   ];
   const holder = el("div");
-  const more = el("button", { type: "button", id: "more" }, "Load more");
   let rows = [];
   const load = async () => {
     const last = rows[rows.length - 1];
-    const page = await api(`report/log?${qs({ ...filters, limit: PAGE, before: last ? `${last.received_at},${last.id}` : "" })}`);
+    const page = await api(`report/log?${qs({ ...f, limit: PAGE, before: last ? `${last.received_at},${last.id}` : "" })}`);
     rows = rows.concat(page);
-    holder.replaceChildren(table(rows, cols));
+    holder.replaceChildren(table(rows, cols, { empty: "No events match. Try other filters or a longer date range." }));
     more.hidden = page.length < PAGE;
   };
-  more.onclick = () => load().catch((e) => status(e.message));
+  const more = actionButton({ id: "more" }, "Load more", load);
   await load();
-  out.append(form, holder, el("div", { class: "pager" }, more,
-    el("a", { href: `/api/report/log?${qs({ ...filters, limit: 5000, format: "csv" })}`, download: "" }, "Download filtered events (CSV)")));
+  out.append(form, panel(null, {}, holder, rows.length ? el("div", { class: "pager" }, more,
+    el("a", { href: `/api/report/log?${qs({ ...f, limit: 5000, format: "csv" })}`, download: "" }, "Download filtered events (CSV)")) : null));
 };
 
 TABS.songs = async (out) => {
@@ -307,63 +460,69 @@ TABS.songs = async (out) => {
   const rows = await api(`report/top?${qs({ sort, limit: 500 })}`);
   const select = el("select", { onchange: () => go("songs", { sort: select.value }) },
     [["plays", "Plays"], ["listened", "Listening time"], ["adds", "Adds"]].map(([v, l]) => el("option", { value: v, selected: v === sort }, l)));
-  const detail = el("div", { id: "song-detail" });
+  // Above the table, so opening a song far down a long list does not put its details out of sight.
+  const detail = el("div", { id: "song-detail", class: "stack", hidden: true });
   const open = async (r) => {
-    detail.replaceChildren(el("p", {}, "Loading…"));
     const [daily, plays] = await Promise.all([
       api(`report/song-daily?${qs({ track: r.track_id })}`), api(`report/plays?${qs({ track: r.track_id, limit: 500 })}`),
     ]);
     const total = daily.reduce((n, d) => n + (d.plays || 0), 0), ended = daily.reduce((n, d) => n + (d.ended || 0), 0);
     detail.replaceChildren(
-      el("h2", {}, `${r.title || r.track_id}${r.artist ? ` · ${r.artist}` : ""}`),
-      el("p", { id: "completion" }, total ? `Completion rate: ${Math.round((100 * ended) / total)}% (${ended} of ${total} plays played to the end)` : "No finished plays in this range."),
-      chart(daily, [{ key: "plays", label: "plays", color: "#e8590c" }]),
-      el("h2", {}, "Who played it"),
-      table(plays, null, { onRow: (p) => go("visitor", { visitor: p.visitor_id }) }));
+      panel(`${r.title || r.track_id}${r.artist ? ` · ${r.artist}` : ""}`, { pad: true, aside: el("button", { type: "button", onclick: () => { detail.hidden = true; } }, "Close") },
+        el("p", { id: "completion", class: "note" }, total ? `Completion rate: ${Math.round((100 * ended) / total)}% (${ended} of ${total} plays played to the end)` : "No finished plays in this range."),
+        total ? chart(daily, [{ key: "plays", label: "plays", cls: "s2" }]) : null),
+      panel("Who played it", {}, table(plays, [
+        { key: "received_at", label: "time" }, { key: "visitor_id", label: "visitor", fmt: visitorLink }, placeCol, deviceCol,
+        { key: "listened_sec", label: "listened", fmt: fmtDur, num: true }, { key: "reason", label: "result" }, { key: "ip", label: "IP" },
+      ], { onRow: (p) => go("visitor", { visitor: p.visitor_id }) })));
+    detail.hidden = false;
+    if (detail.isConnected) detail.scrollIntoView({ block: "start" });
   };
-  out.append(el("div", { class: "filters" }, el("label", {}, "Sort by", select)),
-    table(rows, [
-      { key: "title" }, { key: "artist" }, { key: "provider" }, { key: "play_count", label: "plays", num: true },
-      { key: "add_count", label: "adds", num: true }, { key: "listened_sec", label: "listened", fmt: fmtDur, num: true }, { key: "last_seen_at", label: "last seen" },
-    ], { onRow: (r) => open(r).catch((e) => status(e.message)) }),
-    detail);
-  if (params.track) {
-    const r = rows.find((x) => x.track_id === params.track) || { track_id: params.track };
-    await open(r);
-  }
+  out.append(detail,
+    el("div", { class: "filters" }, el("label", { class: "sort" }, "Sort by", select)),
+    panel(null, {}, table(rows, [
+      songCol, providerCol, { key: "play_count", label: "plays", num: true },
+      { key: "add_count", label: "adds", num: true }, { key: "listened_sec", label: "listened", fmt: fmtDur, num: true }, { key: "last_seen_at", label: "last active" },
+    ], { onRow: (r) => open(r).catch((e) => status(e.message)), empty: "No songs were active in this range." })),
+    el("p", { class: "note" }, "Plays, adds and listening time are all-time totals for songs last active in the chosen dates."));
+  if (params.track) await open(rows.find((x) => x.track_id === params.track) || { track_id: params.track });
 };
 
 TABS.uploads = async (out) => {
   const [rows, cloud] = await Promise.all([api(`report/uploads?${qs()}`), api("uploads/cloud").catch((e) => ({ error: e.message }))]);
   const live = new Map((cloud.resources || []).map((r) => [r.public_id, r]));
-  if (cloud.error) out.append(el("p", { class: "err" }, `Cloudinary is not reachable from the console (${cloud.error}). Sharing and deleting are unavailable.`));
+  if (cloud.error) out.append(el("p", { class: "err", role: "alert" }, `Cloudinary is not reachable from the console (${cloud.error}). Sharing and deleting are unavailable.`));
+  const isShared = (r) => !!live.get(r.public_id)?.tags.includes(SHARED_TAG);
+  const stateOf = (r) => (cloud.error || !r.public_id ? "" : !live.has(r.public_id) ? tag("Deleted") : isShared(r) ? tag("Shared", "on") : tag("Not shared"));
   const actionCell = (r) => {
-    const res = live.get(r.public_id);
-    if (cloud.error || !r.public_id) return el("td");
-    if (!res) return el("td", {}, "Deleted");
-    const shared = res.tags.includes(SHARED_TAG);
-    const enc = encodeURIComponent(r.public_id);
-    const share = el("button", { type: "button", class: "share", onclick: async () => {
-      if (!confirm(shared ? `Remove "${r.title || r.public_id}" from the shared playlist?` : `Add "${r.title || r.public_id}" to the shared playlist that every visitor sees?`)) return;
+    if (cloud.error || !live.has(r.public_id)) return el("td");
+    const shared = isShared(r), name = r.title || r.public_id, enc = encodeURIComponent(r.public_id);
+    const share = actionButton({ class: "share" }, shared ? "Stop sharing" : "Share with everyone", async () => {
+      const yes = shared
+        ? await ask("Stop sharing this song?", `“${name}” leaves the shared playlist. The file stays in Cloudinary.`, { label: "Stop sharing" })
+        : await ask("Share this song with everyone?", `“${name}” joins the shared playlist that every visitor sees.`, { label: "Share with everyone" });
+      if (!yes) return;
       await api(`uploads/${enc}/share`, { method: "POST", body: { shared: !shared } });
       status(shared ? "No longer shared." : "Shared with everyone.");
       render();
-    } }, shared ? "Stop sharing" : "Share with everyone");
-    const del = el("button", { type: "button", class: "danger delete", onclick: async () => {
-      if (!confirm(`Delete "${r.title || r.public_id}" from Cloudinary? This cannot be undone.`)) return;
+    });
+    const del = actionButton({ class: "danger delete" }, "Delete", async () => {
+      if (!await ask("Delete this song?", `“${name}” is removed from Cloudinary. This cannot be undone.`, { label: "Delete song", danger: true })) return;
       await api(`uploads/${enc}`, { method: "DELETE" });
       status("Deleted from Cloudinary.");
       render();
-    } }, "Delete from Cloudinary");
-    return el("td", {}, share, " ", del);
+    });
+    return el("td", { class: "act" }, el("div", {}, share, del));
   };
-  out.append(table(rows, [
-    { key: "at", label: "when", fmt: (v) => timeCell(v) }, { key: "origin", label: "by" }, { key: "title" }, { key: "artist" },
-    { key: "file_name", label: "file" }, { key: "bytes", label: "size", fmt: fmtBytes, num: true }, { key: "mime", label: "type" },
-    { key: "uploader", fmt: (v, r) => (r.origin === "visitor" ? el("td", {}, el("a", { href: `?tab=visitor&visitor=${encodeURIComponent(v)}`, onclick: (e) => { e.preventDefault(); go("visitor", { visitor: v }); } }, v)) : v) },
-    { key: "public_id", label: "preview", fmt: (v) => (cloud.cloudName && v && live.has(v) ? el("td", {}, el("audio", { controls: true, preload: "none", src: `https://res.cloudinary.com/${cloud.cloudName}/video/upload/${v}.mp3` })) : "") },
+  out.append(panel(null, {}, table(rows, [
+    { ...songCol, fmt: (_, r) => twoLine(r.title || r.file_name || r.public_id || "", r.artist, r.file_name || r.public_id) },
+    { key: "state", label: "status", fmt: (_, r) => stateOf(r) },
+    { key: "public_id", label: "preview", fmt: (v, r) => (cloud.cloudName && v && live.has(v) ? el("audio", { controls: true, preload: "none", "aria-label": `Preview ${r.title || v}`, src: `https://res.cloudinary.com/${cloud.cloudName}/video/upload/${v}.mp3` }) : "") },
     { key: "actions", label: "", fmt: (_, r) => actionCell(r) },
-  ], { empty: "No uploads in this range." }));
+    { key: "uploader", label: "uploaded by", fmt: (v, r) => (r.origin === "visitor" ? el("span", {}, "Visitor ", visitorLink(v)) : v) },
+    { key: "at", label: "when", fmt: (v) => timeCell(v) },
+    { key: "bytes", label: "size", fmt: fmtBytes, num: true }, { key: "mime", label: "type" },
+  ], { empty: "No uploads in this range." })));
 };
 
 /** "Artist - Title.mp3" → { artist, title }, like the site's upload dialog. */
@@ -410,26 +569,47 @@ async function uploadSigned(file, sig, onProgress) {
 
 TABS.upload = async (out) => {
   const list = el("div", { id: "upload-rows" });
-  const go_ = el("button", { type: "button", id: "upload-go", disabled: true }, "Upload to the shared playlist");
+  const go_ = el("button", { type: "button", class: "primary", id: "upload-go", disabled: true }, "Upload to the shared playlist");
   const picker = el("input", { type: "file", id: "upload-files", multiple: true, accept: "audio/*,video/*" });
-  let items = [];
-  picker.onchange = () => {
-    items = [...picker.files].map((file) => {
+  const drop = el("label", { class: "drop" }, icon("upload"), el("b", {}, "Choose songs, or drop them here"), el("span", {}, "Any audio or video file. Videos play as audio only."), picker);
+  const queue = panel("Ready to upload", { aside: go_, note: "Check each title and artist first: they are what visitors see." }, list);
+  queue.hidden = true;
+  let items = [], busy = false;
+  const refresh = () => { queue.hidden = !items.length; go_.disabled = busy || items.every((i) => i.done); };
+  const add = (files) => {
+    for (const file of files) {
       const d = describeName(file.name);
-      const title = el("input", { class: "up-title", value: d.title, "aria-label": `Title for ${file.name}` });
-      const artist = el("input", { class: "up-artist", value: d.artist, "aria-label": `Artist for ${file.name}` });
-      const prog = el("progress", { max: 1, value: 0 });
+      const title = el("input", { class: "up-title", value: d.title, placeholder: "Title", "aria-label": `Title for ${file.name}` });
+      const artist = el("input", { class: "up-artist", value: d.artist, placeholder: "Artist", "aria-label": `Artist for ${file.name}` });
+      const prog = el("progress", { max: 1, value: 0, "aria-label": `Progress for ${file.name}` });
       const state = el("span", { class: "up-status" }, fmtBytes(file.size));
-      list.append(el("div", { class: "up-row" }, el("span", {}, file.name), title, artist, el("span", {}, prog, " ", state)));
-      return { file, title, artist, prog, state, done: false };
-    });
-    go_.disabled = !items.length;
+      const remove = el("button", { type: "button", "aria-label": `Remove ${file.name}` }, "Remove");
+      const row = el("div", { class: "up-row" }, el("span", { class: "up-file", title: file.name }, file.name), title, artist, el("div", {}, prog, state), remove);
+      const item = { file, title, artist, prog, state, remove, done: false };
+      remove.onclick = () => { items = items.filter((i) => i !== item); row.remove(); refresh(); };
+      items.push(item);
+      list.append(row);
+    }
+    refresh();
+  };
+  picker.onchange = () => { add([...picker.files]); picker.value = ""; };
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = (e) => {
+    e.preventDefault();
+    drop.classList.remove("over");
+    const files = [...e.dataTransfer.files], media = files.filter((f) => /^(audio|video)\//.test(f.type));
+    if (media.length < files.length) status("Only audio and video files can be uploaded.");
+    add(media);
   };
   go_.onclick = async () => {
-    go_.disabled = true;
+    busy = true;
+    refresh();
     let ok = 0;
-    for (const it of items) {
-      if (it.done) continue;
+    for (const it of [...items]) {
+      if (it.done || !items.includes(it)) continue;
+      it.remove.disabled = true;
+      it.state.className = "up-status";
       it.state.textContent = "Uploading…";
       try {
         const meta = { title: it.title.value.trim() || it.file.name, artist: it.artist.value.trim() };
@@ -444,34 +624,38 @@ TABS.upload = async (out) => {
         it.state.textContent = err.message;
         it.state.className = "up-status err";
       }
+      it.remove.disabled = false;
     }
-    go_.disabled = items.every((i) => i.done);
+    busy = false;
+    refresh();
     if (ok) status(`Uploaded ${ok} song${ok > 1 ? "s" : ""}. Visitors see them on their next page load.`);
   };
   out.append(
-    el("p", {}, "Songs uploaded here go straight to the shared playlist that every visitor sees (tag mixtape-public). Visitors pick them up on their next page load."),
-    el("div", { class: "filters" }, el("label", {}, "Audio or video files", picker), go_),
-    list);
+    el("p", { class: "note" }, "Songs uploaded here go straight to the shared playlist. Visitors see them on their next page load."),
+    drop, queue);
 };
 
 TABS.errors = async (out) => {
   const [errors, fallbacks] = await Promise.all([api(`report/errors?${qs()}`), api(`report/fallbacks?${qs()}`)]);
+  const HOSTS = { cloudinary: "Cloudinary", pages: "GitHub Pages" };
   out.append(
-    el("h2", {}, "Play errors"),
-    table(errors, [
-      { key: "title" }, { key: "artist" }, { key: "provider" }, { key: "message" }, { key: "count", num: true },
+    panel("Play errors", {}, table(errors, [
+      songCol, providerCol, { key: "message", label: "error" }, { key: "count", label: "times", num: true },
       { key: "visitors", num: true }, { key: "last_seen_at", label: "last seen" },
-    ], { empty: "No play errors in this range." }),
-    el("h2", {}, "Bundled songs: which copy played"),
-    el("p", {}, "Plays of the bundled songs by host. Plays from \"pages\" while Cloudinary is the primary copy are fallbacks."),
-    table(fallbacks, [{ key: "title" }, { key: "track_id", label: "track" }, { key: "host" }, { key: "plays", num: true }, { key: "last_seen_at", label: "last seen" }],
-      { empty: "No bundled-song plays with a host in this range." }));
+    ], { empty: "No play errors in this range." })),
+    panel("Bundled songs: which copy played", { note: "While Cloudinary is the primary copy, plays from GitHub Pages are fallbacks." },
+      table(fallbacks, [songCol, { key: "host", label: "played from", fmt: (v) => HOSTS[v] || v }, { key: "plays", num: true }, { key: "last_seen_at", label: "last played" }],
+        { empty: "No bundled songs played in this range." })));
 };
 
 TABS.access = async (out) => {
   const rows = await api("admin/log?limit=1000");
-  out.append(el("p", {}, "Every request to this console, sign-in attempts included (refused ones name the account and the reason)."),
-    table(rows, [{ key: "at", label: "time" }, { key: "email" }, { key: "ip" }, { key: "method" }, { key: "path" }, { key: "query" }, { key: "status", num: true }]));
+  out.append(el("p", { class: "note" }, "Every request to this console, including sign-in attempts. Refused sign-ins name the account and the reason."),
+    panel(null, {}, table(rows, [
+      { key: "at", label: "time", fmt: (v) => timeCell(v) }, { key: "email", label: "account" },
+      { key: "status", fmt: (v) => tag(v, v >= 400 ? "bad" : null) }, { key: "method" }, { key: "path" },
+      { key: "query", label: "details" }, { key: "ip", label: "IP" },
+    ], { empty: "No requests logged yet." })));
 };
 
 // ---------- Sign-in ----------
@@ -519,7 +703,8 @@ async function showSignIn() {
   if (signInShown) return;
   signInShown = true;
   $("app").hidden = true;
-  $("topbar").hidden = true;
+  if ($("confirm").open) $("confirm").close();
+  document.title = "Mixtape admin";
   $("signin-view").hidden = false;
   $("signin-retry").hidden = true;
   signInBusy("Loading Google sign-in…");
@@ -534,7 +719,7 @@ async function showSignIn() {
       signInBusy(""); // before rendering: the button's width is measured
       $("signin").replaceChildren();
       const dark = matchMedia("(prefers-color-scheme: dark)").matches;
-      const width = Math.min(320, $("signin-view").querySelector(".lead").clientWidth);
+      const width = Math.min(340, $("signin-view").querySelector(".lead").clientWidth);
       google.accounts.id.renderButton($("signin"), { theme: dark ? "filled_black" : "outline", size: "large", text: "signin_with", locale: "en", width });
     } else if (!cfg.dev) {
       $("signin-error").textContent = "GOOGLE_CLIENT_ID is not set on the mixtape-admin Worker.";
@@ -551,9 +736,8 @@ function signedIn(email) {
   signInShown = false;
   signInBusy("");
   $("signin-error").textContent = "";
-  $("me").textContent = email;
+  $("me").textContent = $("me").title = email;
   $("signin-view").hidden = true;
-  $("topbar").hidden = false;
   $("app").hidden = false;
   render();
 }
@@ -562,15 +746,30 @@ async function signOut() {
   await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
   window.google?.accounts?.id?.disableAutoSelect();
   $("view").replaceChildren();
+  shown = null;
   showSignIn();
 }
 
 // ---------- Start ----------
 
 const day = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-$("to").value = day(new Date());
-$("from").value = day(new Date(Date.now() - 29 * 86400000));
-$("from").onchange = $("to").onchange = () => render();
+/** Marks the preset that matches the date inputs, if any. */
+function markRange() {
+  const from = $("from").value, to = $("to").value, today = day(new Date());
+  for (const b of document.querySelectorAll("#range [data-days]")) {
+    const n = Number(b.dataset.days);
+    b.setAttribute("aria-pressed", String(n ? to === today && from === day(new Date(Date.now() - (n - 1) * 86400000)) : !from && !to));
+  }
+}
+function setRange(days) {
+  $("to").value = days ? day(new Date()) : "";
+  $("from").value = days ? day(new Date(Date.now() - (days - 1) * 86400000)) : "";
+  markRange();
+}
+setRange(30);
+const rangeChanged = () => { markRange(); delete params.offset; render(); }; // paged lists start from the top again
+$("from").onchange = $("to").onchange = rangeChanged;
+for (const b of document.querySelectorAll("#range [data-days]")) b.onclick = () => { setRange(Number(b.dataset.days)); rangeChanged(); };
 $("signout").onclick = signOut;
 $("dev-signin").onclick = () => createSession("");
 $("signin-retry").onclick = () => { $("signin-error").textContent = ""; showSignIn(); };

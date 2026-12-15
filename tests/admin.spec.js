@@ -132,14 +132,14 @@ test("a visitor's history is grouped by session, and erase asks first", async ({
   await expect(page.locator('article[data-session="session-b"]')).toContainText("Played “Majboor” for 2 min 0 s (ended) from pages");
   expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
 
-  let asked = "";
-  page.once("dialog", (d) => { asked = d.message(); d.dismiss(); });
   await page.click("#erase");
-  expect(asked).toContain("2 sessions and 4 events");
+  await expect(page.locator("#confirm-text")).toContainText("2 sessions and 4 events");
+  await page.click("#confirm-no");
+  await expect(page.locator("#confirm")).toBeHidden();
   expect(calls.some((c) => c.method === "DELETE")).toBe(false);
 
-  page.once("dialog", (d) => d.accept());
   await page.click("#erase");
+  await page.click("#confirm-yes");
   await expect.poll(() => calls.find((c) => c.method === "DELETE")?.path).toBe("visitors/visitor-0001");
 });
 
@@ -167,12 +167,12 @@ test("the uploads tab shares and deletes with confirmation", async ({ page }) =>
   const row = page.locator("tr", { hasText: "Admin song" });
   await expect(row.locator("button.share")).toHaveText("Stop sharing");
   await expect(row.locator("audio")).toHaveAttribute("src", "https://res.cloudinary.com/test/video/upload/mixtape/shared/abc.mp3");
-  page.once("dialog", (d) => d.accept());
   await row.locator("button.share").click();
+  await page.click("#confirm-yes");
   await expect.poll(() => calls.find((c) => c.path.endsWith("/share"))?.path).toBe("uploads/mixtape%2Fshared%2Fabc/share");
   expect(JSON.parse(calls.find((c) => c.path.endsWith("/share")).body)).toEqual({ shared: false });
-  page.once("dialog", (d) => d.accept());
   await page.locator("tr", { hasText: "Admin song" }).locator("button.delete").click();
+  await page.click("#confirm-yes");
   await expect.poll(() => calls.find((c) => c.method === "DELETE")?.path).toBe("uploads/mixtape%2Fshared%2Fabc");
 });
 
@@ -191,4 +191,36 @@ test("an expired session returns to the sign-in button, and sign out posts logou
   await expect(page.locator("#fake-google")).toBeVisible();
   expect(s.calls.some((c) => c.path === "auth/logout" && c.method === "POST")).toBe(true);
   expect(await page.evaluate(() => window.__gsiDisabled)).toBe(true);
+});
+
+test("date presets drive the range, and empty days are drawn as zero", async ({ page }) => {
+  const { calls } = await stub(page, { session: true });
+  const points = async () => (await page.locator("svg.chart polyline").first().getAttribute("points")).split(" ").length;
+  await page.goto(PAGE);
+  await expect(page.locator('[data-days="30"]')).toHaveAttribute("aria-pressed", "true");
+  await page.click('[data-days="0"]');
+  await expect(page.locator('[data-days="0"]')).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => calls.filter((c) => c.path === "report/overview").at(-1).search).not.toContain("from=");
+  await expect.poll(points).toBe(2); // two days of data and no chosen range
+  await page.locator("svg.chart").focus();
+  await page.keyboard.press("End");
+  await expect(page.locator("svg.chart")).toHaveAttribute("aria-label", /2 visitors, 9 plays/);
+  await page.fill("#from", "2026-12-01");
+  await page.fill("#to", "2026-12-14");
+  await expect.poll(points).toBe(14);
+});
+
+test("a failed share says why, and a second file pick keeps the first", async ({ page }) => {
+  await stub(page, { session: true });
+  await page.route("**/api/uploads/*/share", (r) => r.fulfill({ status: 502, body: "Cloudinary said no" }));
+  await page.goto(`${PAGE}?tab=uploads`);
+  await page.locator("button.share").click();
+  await page.click("#confirm-yes");
+  await expect(page.locator("#status")).toHaveText("Cloudinary said no");
+  await page.click('[data-tab="upload"]');
+  await page.setInputFiles("#upload-files", "tests/fixtures/tone.wav");
+  await page.setInputFiles("#upload-files", "tests/fixtures/tone.wav");
+  await expect(page.locator(".up-row")).toHaveCount(2);
+  await page.locator(".up-row button").first().click();
+  await expect(page.locator(".up-row")).toHaveCount(1);
 });
