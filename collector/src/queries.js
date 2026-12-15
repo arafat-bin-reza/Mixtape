@@ -1,6 +1,5 @@
-// Read views over the audit log, shared by both Workers (plan.md §17.1 "Shared code", §17.4): mixtape-audit serves
-// them under /v1/admin/* with the ADMIN_TOKEN, mixtape-admin under /api/* after Google sign-in. Every view is fixed
-// SQL with whitelisted filters and bound parameters; nothing from the request reaches the SQL text.
+// Read views over the audit log (plan.md §17.1, §17.4), served by mixtape-admin under /api/* after Google sign-in. Every
+// view is fixed SQL with whitelisted filters and bound parameters; nothing from the request reaches the SQL text.
 import { parseBefore, breakdownFor } from "./lib.js";
 
 /** Milliseconds from a number or a date. A bare end date covers that whole day. */

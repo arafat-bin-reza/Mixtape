@@ -8,8 +8,6 @@ workers_dev = true
 ALLOWED_ORIGINS = "https://arafat-bin-reza.github.io,http://localhost:8000"
 RETENTION_DAYS = "365"
 
-# Secrets are never written here. Set the admin token with: npx wrangler secret put ADMIN_TOKEN
-
 [[d1_databases]]
 binding = "DB"
 database_name = "mixtape-audit"

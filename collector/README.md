@@ -2,16 +2,14 @@
 
 Two Cloudflare Workers on one D1 database. Both have their config in this folder, which has its own `package.json`; nothing here is loaded by the site.
 
-- **`mixtape-audit`** (`wrangler.toml`, `src/index.js`) receives the usage log from the Mixtape web app and serves the token-protected admin page and routes (design: Part D of the earlier `plan.md`, in git history).
+- **`mixtape-audit`** (`wrangler.toml`, `src/index.js`) receives the usage log from the Mixtape web app, and nothing else (design: Part D of the earlier `plan.md`, in git history).
 - **`mixtape-admin`** (`wrangler.admin.toml`, `src/admin-worker.js`, page in `admin/`) is the admin console with Sign in with Google (`../plan.md`, Part 3). It reads the same database, never accepts events, and also uploads, shares and deletes songs in Cloudinary. See [Admin console](#admin-console).
 
-The views both of them read are defined once, in `src/queries.js`.
+The views the console reads are defined in `src/queries.js`.
 
 ### mixtape-audit
 
 - `POST /v1/events` is public. It accepts batches only from the origins in `ALLOWED_ORIGINS`, validates and truncates every field, rate-limits per IP, and records the sender's IP and Cloudflare location itself.
-- `/v1/admin/*` needs `Authorization: Bearer <ADMIN_TOKEN>`. The token is a Worker secret and is never written to this repository.
-- `GET /v1/admin/` is a read-only admin page. The page itself contains no data: it asks for the admin token, keeps it for the browser tab only, and shows the views below as tables with CSV download.
 - A daily cron deletes sessions and events older than `RETENTION_DAYS` and clears the IP and visitor id on catalogue rows of that age.
 
 ## Deploy
@@ -22,7 +20,6 @@ npm install
 npx wrangler login                        # opens the browser; approve access
 npx wrangler d1 create mixtape-audit      # copy the printed database_id into wrangler.toml
 npm run schema:remote                     # creates the tables
-npx wrangler secret put ADMIN_TOKEN       # paste a long random string; keep a copy somewhere safe
 npm run deploy                            # prints https://mixtape-audit.<subdomain>.workers.dev
 ```
 
@@ -34,7 +31,7 @@ If the site moves to another address, add it to `ALLOWED_ORIGINS` in `wrangler.t
 
 ```bash
 npm run schema:local
-npx wrangler dev --port 8787 --var ADMIN_TOKEN:localtest
+npx wrangler dev --port 8787
 ```
 
 `schema.sql` is safe to run again; run it after pulling changes to it (`npm run schema:local`, and `npm run schema:remote` for the live database).
@@ -43,42 +40,23 @@ Requests from `http://localhost:8000` are accepted, so `npm run serve` in the re
 
 ## Read the log
 
-In a browser, open `https://mixtape-audit.<subdomain>.workers.dev/v1/admin/` and paste the admin token. The tabs are: Visitors, Activity of one IP or visitor, Links added, Most played, and Who played a track. Clicking an IP address, visitor id or track id opens the matching view for it. For stronger protection, put Cloudflare Access in front of `/v1/admin/*` in the Zero Trust dashboard; the token is still required.
+Sign in to the [admin console](#admin-console). Its views are also available as JSON, or as a CSV download with `format=csv`, by opening a `/api/` address in the same signed-in browser, for example:
 
-From a terminal:
+- `/api/sessions?from=2026-11-01&to=2026-11-30&format=csv`
+- `/api/events?visitor=<visitor id>&format=csv`
+- `/api/tracks?format=csv`
+- `/api/report/links?format=csv`
+- `/api/report/activity?ip=203.0.113.7` (needs `ip` or `visitor`)
 
-```bash
-TOKEN=...   # the ADMIN_TOKEN value
-BASE=https://mixtape-audit.<subdomain>.workers.dev/v1/admin
-
-curl -H "Authorization: Bearer $TOKEN" "$BASE/sessions?from=2026-11-01&to=2026-11-30&format=csv" -o sessions.csv
-curl -H "Authorization: Bearer $TOKEN" "$BASE/events?ip=203.0.113.7"
-curl -H "Authorization: Bearer $TOKEN" "$BASE/events?visitor=<visitor id>&format=csv"
-curl -H "Authorization: Bearer $TOKEN" "$BASE/events?track=<track id>&type=play_start"
-curl -H "Authorization: Bearer $TOKEN" "$BASE/tracks?format=csv" -o tracks.csv
-curl -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/visitors/<visitor id>"    # erasure request
-
-# The admin page's views, as JSON or CSV
-curl -H "Authorization: Bearer $TOKEN" "$BASE/report/visitors?from=2026-11-01&to=2026-11-30&format=csv"
-curl -H "Authorization: Bearer $TOKEN" "$BASE/report/activity?ip=203.0.113.7"          # needs ip or visitor
-curl -H "Authorization: Bearer $TOKEN" "$BASE/report/links?format=csv"
-curl -H "Authorization: Bearer $TOKEN" "$BASE/report/top"
-curl -H "Authorization: Bearer $TOKEN" "$BASE/report/plays?track=<track id>"           # needs track
-
-# The console's views (added with the admin console) work with the token too
-curl -H "Authorization: Bearer $TOKEN" "$BASE/report/overview?from=2026-11-01&to=2026-11-30"
-curl -H "Authorization: Bearer $TOKEN" "$BASE/report/timeline?visitor=<visitor id>&format=csv"
-curl -H "Authorization: Bearer $TOKEN" "$BASE/report/log?type=play_error&q=<title text>"
-curl -H "Authorization: Bearer $TOKEN" "$BASE/report/fallbacks"                         # which copy of each bundled song played
-```
+For access from a terminal, use the [saved queries](#saved-queries) with `wrangler d1 execute`.
 
 Filters: `from`, `to` (date or milliseconds; a bare `to` date includes that whole day), `ip`, `visitor`, `limit` (default 500, max 5000) everywhere; `track`, `session`, `type` on events; `track`, `provider` on tracks. Every `*_at` column has a readable `*_utc` twin.
 
-Console views: `report/overview`, `report/daily`, `report/breakdown?by=provider|country|device_type|browser`, `report/people` (`sort`, `offset`), `report/visitor` and `report/timeline` (need `visitor`), `report/log` (`type`, `provider`, `track`, free text `q`, and `before=<received_at>,<id>` for the next page), `report/song-daily` (needs `track`), `report/uploads`, `report/errors`, `report/fallbacks`. `report/top` also takes `sort=plays|listened|adds`.
+Report views: `report/visitors`, `report/activity`, `report/links`, `report/plays` (needs `track`), `report/overview`, `report/daily`, `report/breakdown?by=provider|country|device_type|browser`, `report/people` (`sort`, `offset`), `report/visitor` and `report/timeline` (need `visitor`), `report/log` (`type`, `provider`, `track`, free text `q`, and `before=<received_at>,<id>` for the next page), `report/song-daily` (needs `track`), `report/uploads`, `report/errors`, `report/fallbacks`. `report/top` also takes `sort=plays|listened|adds`.
 
 ## Admin console
 
-`mixtape-admin` serves a console at its `workers.dev` address: an overview with daily charts and breakdowns, the visitor list, each visitor's full history grouped by session (with CSV download and erase), a searchable activity log, songs with completion rates, every Cloudinary upload (with preview, share and delete), an upload form for the shared playlist, play errors and bundled-song fallbacks, and a log of who used the console. Sign-in is with Google: the Worker checks Google's ID token (signature, issuer, audience, age, nonce, verified email) and that the address is in `ADMIN_EMAILS`, then sets a 12-hour HMAC-signed session cookie. No Cloudflare Access or Zero Trust is involved. The token page above keeps working, unchanged.
+`mixtape-admin` serves a console at its `workers.dev` address: an overview with daily charts and breakdowns, the visitor list, each visitor's full history grouped by session (with CSV download and erase), a searchable activity log, songs with completion rates, every Cloudinary upload (with preview, share and delete), an upload form for the shared playlist, play errors and bundled-song fallbacks, and a log of who used the console. Sign-in is with Google: the Worker checks Google's ID token (signature, issuer, audience, age, nonce, verified email) and that the address is in `ADMIN_EMAILS`, then sets a 12-hour HMAC-signed session cookie. No Cloudflare Access or Zero Trust is involved.
 
 ### Set up (once)
 
@@ -107,9 +85,9 @@ All under `/api/` on `mixtape-admin`; every route except the three sign-in route
 |---|---|
 | `GET /api/auth/config`, `POST /api/auth/session`, `POST /api/auth/logout` | Sign-in (client id and nonce, ID token check, sign out) |
 | `GET /api/me` | The signed-in address |
-| `GET /api/report/...`, `/api/sessions`, `/api/events`, `/api/tracks` | The same views as the token routes, with `format=csv` |
+| `GET /api/report/...`, `/api/sessions`, `/api/events`, `/api/tracks` | The views listed under [Read the log](#read-the-log), with `format=csv` |
 | `DELETE /api/visitors/<id>` | Erase a visitor |
-| `GET /api/admin/log` | Who used the console (not available with the token) |
+| `GET /api/admin/log` | Who used the console |
 | `POST /api/upload-signature`, `POST /api/uploads` | Signed parameters for a direct browser upload to `mixtape/shared/`, then the record of it |
 | `GET /api/uploads/cloud` | Uploads that still exist in Cloudinary, with their tags |
 | `POST /api/uploads/<public id>/share`, `DELETE /api/uploads/<public id>` | Add or remove the `mixtape-public` tag; delete (with CDN invalidation). Refused outside `mixtape/` and for the bundled songs in `mixtape/repo/` |

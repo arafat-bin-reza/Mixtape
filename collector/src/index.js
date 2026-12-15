@@ -1,10 +1,7 @@
 // Mixtape audit collector (plan.md Part D): a Cloudflare Worker writing to D1.
-// POST /v1/events is public and validated; the /v1/admin/* data routes need the ADMIN_TOKEN secret.
-// The views themselves live in queries.js, shared with the admin console Worker (admin-worker.js).
+// POST /v1/events, public and validated, is its only route; the log is read through the admin console Worker (admin-worker.js).
 // Pure helpers live in lib.js: a Worker entry module may only export handlers.
-import { MAX_BODY, parseBatch, parseUA, toCsv } from "./lib.js";
-import { ADMIN_PAGE } from "./admin-page.js";
-import { runView, hasView, eraseVisitor } from "./queries.js";
+import { MAX_BODY, parseBatch, parseUA } from "./lib.js";
 
 const nul = (v) => v ?? null;
 const J = (path) => `json_extract(value, '$.${path}')`;
@@ -95,47 +92,6 @@ async function ingest(req, env) {
   return new Response(null, { status: 204, headers: cors });
 }
 
-// ---------- Admin ----------
-
-async function sameToken(a, b) {
-  const h = async (s) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
-  const [x, y] = await Promise.all([h(a), h(b)]);
-  let d = 0;
-  for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i];
-  return d === 0;
-}
-
-async function admin(req, env, url) {
-  const given = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!env.ADMIN_TOKEN || !given || !(await sameToken(given, env.ADMIN_TOKEN))) {
-    return new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
-  }
-  const path = url.pathname.replace(/\/+$/, "");
-  const del = /^\/v1\/admin\/visitors\/([A-Za-z0-9_-]{8,64})$/.exec(path);
-  if (del) {
-    if (req.method !== "DELETE") return new Response("Method not allowed", { status: 405 });
-    return Response.json(await eraseVisitor(env.DB, del[1]));
-  }
-  const name = path.slice("/v1/admin/".length);
-  if (!hasView(name)) return new Response("Not found", { status: 404 });
-  if (req.method !== "GET") return new Response("Method not allowed", { status: 405 });
-  const r = await runView(env.DB, name, url.searchParams);
-  if (r.error) return new Response(r.error, { status: r.status });
-  if (url.searchParams.get("format") === "csv") {
-    return new Response(toCsv(r.rows), { headers: { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="${name.replace("/", "-")}.csv"`, "Cache-Control": "no-store" } });
-  }
-  return Response.json(r.rows, { headers: { "Cache-Control": "no-store" } });
-}
-
-/** The admin page is a static shell with no data in it; every table it shows comes from the token-protected routes above. */
-const adminPage = () => new Response(ADMIN_PAGE, {
-  headers: {
-    "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
-    "X-Content-Type-Options": "nosniff", "X-Robots-Tag": "noindex",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-  },
-});
-
 async function purge(env) {
   const days = Number(env.RETENTION_DAYS) || 365;
   const cutoff = Date.now() - days * 86400000;
@@ -151,10 +107,6 @@ export default {
     const url = new URL(req.url);
     try {
       if (url.pathname === "/v1/events") return await ingest(req, env);
-      if (url.pathname === "/v1/admin" || url.pathname === "/v1/admin/") {
-        return req.method === "GET" ? adminPage() : new Response("Method not allowed", { status: 405 });
-      }
-      if (url.pathname.startsWith("/v1/admin/")) return await admin(req, env, url);
     } catch (err) {
       console.error(err?.message || err);
       return new Response("Server error", { status: 500 });
