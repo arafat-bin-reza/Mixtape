@@ -1,363 +1,338 @@
-# Plan: clear the "Add a link" dialog after a link is added
+# Plan: bundled songs on Cloudinary and GitHub Pages, every upload kept in Cloudinary, and an admin audit page with email sign-in
 
-## 1. Goal
+Three parts that can ship separately, in this order: Part 1 (bundled songs on both hosts), Part 2 (uploads always end up in Cloudinary), Part 3 (audit page). Part 3's Uploads view reads what Part 2 records. Sections are numbered continuously so they can be referenced as §n.
 
-After a link is added to the playlist, every field of the "Add a link" dialog (`#link-dialog`) is empty, so the next time the dialog opens nothing from the previous link is left in it.
-
-## 2. Current behaviour
-
-All of the dialog logic is in `js/ui.js`.
-
-- `submitLink()` saves the track, calls `addTracks()`, closes the dialog and shows a toast. It clears nothing itself.
-- The dialog's `close` listener runs `linkSeq++; resetLink()`. `resetLink()` only drops `linkPending`, disables `#link-add`, hides `#link-preview` and empties `#link-status`.
-- `openLinkDialog(prefill = "")` overwrites `#link-url` with the prefill when the dialog is next opened.
-
-What is left behind after an add:
-
-| Field | State after add | Cleared today? |
-|---|---|---|
-| `#link-url` | still holds the added URL | only on the next open, by `openLinkDialog` |
-| `#link-title-input` | still holds the title (including the user's edit) | no, hidden with the preview and overwritten by the next successful lookup |
-| `#link-artist` | still holds the artist | no, same as the title |
-| `#link-cover` | `src` still points at the previous cover | no, hidden with the preview |
-| `#link-provider` | still holds the previous provider/duration text | no, hidden with the preview |
-| `#link-status` | empty | yes |
-| `#link-add` | disabled | yes |
-| pending debounce (`linkTimer`, 400 ms) | can still fire `checkLink()` after the dialog has closed | no |
-
-So the stale values are hidden rather than cleared, and the URL field is only emptied as a side effect of the next open. The debounce is the one path that can show stale state: closing within 400 ms of typing lets `checkLink()` run against the closed dialog and fill it again.
-
-## 3. Design
-
-Clear the whole form in one place, on the dialog's `close` event, instead of relying on the next open.
-
-- **Where:** extend the existing `close` listener. `close` fires after a successful add, after Cancel and after Esc, so all three leave the dialog empty. This is a superset of the request (clearing only after an add would need a second code path and would leave Cancel/Esc with the hidden stale values); if clearing must happen strictly after an add only, move the call into `submitLink()` instead.
-- **What:** a new `clearLinkForm()` next to `resetLink()`:
-  - `$("link-form").reset()` empties `#link-url`, `#link-title-input` and `#link-artist` (none has a default value in `index.html`);
-  - `#link-cover`: remove `src`, set `hidden`;
-  - `#link-provider`: `textContent = ""`;
-  - cancel the pending debounce with `clearTimeout(linkTimer)`;
-  - `linkSeq++` and `resetLink()` as today (pending link, Add button, preview, status).
-- **`linkTimer`** is currently a local inside `initUI()`. Hoist it to module scope beside `linkSeq` / `linkPending` so `clearLinkForm()` can cancel it.
-- **`resetLink()` stays as it is.** `checkLink()` calls it on every keystroke lookup, where the URL the user is typing must not be wiped.
-- **Failure case unchanged:** if `urlTracks.save()` throws, `submitLink()` never reaches `close()`, so the dialog stays open with the user's input intact.
-- **Paste-to-add unchanged:** `openLinkDialog(text)` sets `#link-url` after the previous close has already cleared it, so the prefill still works.
-
-No change to `index.html`, CSS, state, or any other module. No element ids change.
-
-## 4. Changes
-
-`js/ui.js` only:
-
-1. Move `let linkTimer;` from `initUI()` to the module-level `let linkSeq = 0, linkPending = null;` line.
-2. Add `clearLinkForm()` as described in §3.
-3. Change the listener to `$("link-dialog").addEventListener("close", clearLinkForm);`.
-
-About ten lines in total.
-
-## 5. Tests
-
-Add one browser test to `tests/links.spec.js` (it already stubs `config.json` to `{}` and uses the `TONE` fixture, so nothing new touches the network):
-
-1. Open the dialog, fill `#link-url` with `TONE`, wait for `#link-add` to be enabled, edit `#link-artist`, click `#link-add`.
-2. With the dialog closed, assert `#link-url`, `#link-title-input` and `#link-artist` have value `""`, `#link-provider` has empty text, and `#link-cover` has no `src`.
-3. Click `#add-link` again and assert `#link-url` is empty, `#link-preview` is hidden, `#link-status` is empty and `#link-add` is disabled.
-
-A second short case covers Cancel: fill the URL, wait for the preview, click `#link-cancel`, assert the same fields are empty.
-
-Existing tests that must still pass unchanged: the duplicate-link test (reopens the dialog and fills the same URL), the paste-prefill test, and the YouTube and Spotify add flows.
-
-## 6. Verification
-
-```bash
-npx playwright test tests/links.spec.js
-npm test
-```
-
-In PowerShell, when port 8000 is taken: `$env:PORT = 8010; npx playwright test tests/links.spec.js`.
-
-Manual check with `npm run serve`: add a link, reopen the dialog (empty), paste a link on the page (prefilled and looked up), type a URL and press Esc within 400 ms, then reopen (empty, no late lookup result).
-
-## 7. Out of scope
-
-- The upload dialog (`#upload-dialog`), which already resets its queue on close.
-- Keeping the dialog open after an add so several links can be added in a row.
+Earlier plans (link playback, Cloudinary uploads, Spotify, the usage audit log, the YouTube audio-only work) are in the git history of this file: `git log -- plan.md`. Section numbers quoted in code comments and in `collector/` refer to those versions.
 
 ---
 
-# Plan: accept any kind of audio or video file when uploading a song, and play it as audio
+## Part 1. Keep the bundled songs on both GitHub Pages and Cloudinary
 
-## 1. Goal
+### 1. Goal
 
-"Add files" (the picker and drag-and-drop) accepts any audio or video file, not only the twelve extensions on today's whitelist. A file is turned away in the browser only when it is clearly neither audio nor video, or is over the size limit. A video is always played as an audio song: only its soundtrack is heard, no picture is shown, and it sits in the playlist like any other track.
+Every song in `assets/audio/` is stored in two places: GitHub Pages (as today) and Cloudinary. The player streams from one and, if that fails, switches to the other without the visitor noticing and without the track being marked as failed. Adding or replacing a file in `assets/audio/` updates both copies with no manual step.
 
-## 2. Current behaviour
+### 2. Current behaviour
 
-There are three separate format gates, and they disagree with each other.
+- `scripts/generate-tracks.mjs` scans `assets/audio/`, writes `data/tracks.json` with `src: "assets/audio/<file>"`, and `.github/workflows/generate-tracks.yml` runs it on pushes that touch `assets/audio/**`. Nothing touches the network.
+- The two bundled songs are uncompressed WAV: `alvida-alvida.wav` (46 MB) and `majboor.wav` (30 MB). Every play downloads the full WAV from GitHub Pages.
+- Repo tracks have no `provider`, so `player.js` plays them with the `html-audio` engine. If the audio element errors, `fail()` calls `onError` in `app.js`, which adds the id to `state.failed` and skips the track. The only fallback today is the resolver one (`unresolved` set): a YouTube track the resolver cannot serve is reloaded through the embed.
+- Cloudinary is used only for visitor uploads (`folder: mixtape`, tag `mixtape`) and the owner-curated shared list (tag `mixtape-public`).
 
-| Gate | Where | Rule today |
-|---|---|---|
-| File picker | `index.html`, `#file` `accept` | `audio/*,video/*` plus 12 extensions. Drag-and-drop bypasses it. |
-| Cloud upload | `cloud-upload.js` `validate()` | The extension must be in `allowedFormats` from `config.json` (falls back to `DEFAULT_FORMATS`). The MIME type is ignored, so `song.aiff` or `voice.amr` is refused with "not a supported format" even though the browser reports `audio/*`. |
-| Device-only fallback | `local-files.js` `isAudioFile()` | MIME starts with `audio/` or `video/`, **or** the extension is in `AUDIO_EXT` (the same 12). Then `probe()` must be able to read a duration, so the browser's own decoder is the real limit. |
+### 3. Design
 
-A refused row in the upload dialog shows the error and a "Keep on this device only" button, and Upload is disabled when every row is refused.
+#### 3.1 Upload the bundled songs to Cloudinary from CI
 
-There is a fourth gate outside the repo: the Cloudinary preset `mixtape-unsigned`. The original design notes recommended setting its "Allowed formats" to `mp3,m4a,aac,ogg,opus,wav,flac,mp4,webm,mov` in the console. Whether that was done is not visible from the code. If it was, Cloudinary refuses anything else no matter what the browser allows.
+A new script, `scripts/sync-cloudinary.mjs`, runs after `generate-tracks.mjs`, both in the workflow and on request with `npm run sync:cloud`:
 
-Playback does not depend on the uploaded format: `toRecord()` always plays the `<public_id>.mp3` rendition, so anything Cloudinary can decode plays in every browser.
+1. Read `data/tracks.json`. For each repo track, hash its file (SHA-256, first 12 hex characters).
+2. If the track already has `cloud.sha` equal to that hash, skip it.
+3. Otherwise upload the file to `https://api.cloudinary.com/v1_1/<cloud>/video/upload` with:
+   - `public_id: mixtape/repo/<id>-<sha>`. The hash in the id makes each upload immutable, so a replaced file gets a new URL, browser and CDN caches never serve the old audio, and no overwrite is needed;
+   - `tags: mixtape,mixtape-repo`. **Never** `mixtape-public`, or the song would appear a second time through the shared list;
+   - `context: caption=<title>|alt=<artist>`;
+   - `eager: f_mp3,br_192k` with `eager_async: true`, so the MP3 rendition exists before anyone asks for it. A 46 MB WAV may be too large for Cloudinary to transcode on the first request (step 1 of §6 checks this).
+4. Write `cloud: { publicId, sha }` back into the track in `data/tracks.json`.
 
-Video is already played as audio today, for the four video extensions on the whitelist (`mp4 m4v webm mov`), and nothing in that path needs to change:
+The script never writes a URL into `tracks.json`; the browser builds it with the existing `deliveryUrls()` in `cloud-upload.js`, so a change of cloud name needs no regeneration.
 
-- **Cloud:** the `.mp3` delivery URL makes Cloudinary extract and transcode the soundtrack, so the browser never receives the picture. The cover is the `fl_waveform` image, not a video frame.
-- **Device-only:** the `html-audio` engine plays the Blob through `new Audio()`, which decodes only the audio track of a video container. `probe()` reads the duration the same way.
-- Neither path sets `track.provider` to an embed provider, so `#cover` never gets `data-embed` and no video surface is rendered.
+**Credentials.** The upload is **signed**, with the API key and secret stored as the GitHub Actions secret `CLOUDINARY_URL` (`cloudinary://<key>:<secret>@tivkdskh`). The secret lives only in the repository's Actions settings, never in a file. This is what allows a fixed `public_id`, eager transformations and the `mixtape-repo` tag without loosening the public unsigned preset (§20, decision 2). When the secret is absent (forks, local runs without it), the script prints a notice and exits 0, so the workflow still commits `tracks.json`. The script uses `fetch` and `node:crypto` to sign requests itself; no Cloudinary SDK dependency.
 
-So the work is to widen what is accepted, not to build an audio-only playback path.
+The alternative, uploading with the existing unsigned preset, needs no secret but cannot set the eager MP3 or the tag unless the preset is changed for everyone, and any visitor could then upload into `mixtape/repo`. Not recommended.
 
-## 3. Design
+#### 3.2 Keep `cloud` across regenerations
 
-Replace the extension whitelist with one "is this audio or video?" test shared by both paths, and let Cloudinary (cloud) or the browser decoder (device-only) be the judge of whether a particular file can actually be read.
+`generate-tracks.mjs` gains the same hash and writes `sha` on every track. It carries the previous `cloud` field over only when the previous `cloud.sha` equals the new `sha`; a replaced file therefore loses its `cloud` field until the sync script has uploaded the new version, and plays from GitHub Pages meanwhile. The generator stays offline.
 
-### 3.1 One shared test
+Track shape for repo tracks becomes `{ id, title, artist, src, cover, duration, source: "repo", sha, cloud?: { publicId, sha } }`. The `id` is unchanged, so saved `last` tracks, the audit log and the playlist order are unaffected.
 
-Rename `isAudioFile(file)` in `local-files.js` to `isMediaFile(file)`, widen it, and use it from `cloud-upload.js` too (`local-files.js` only imports `db.js` and `probe.js`, so there is no import cycle and it stays loadable in the Node unit tests; nothing outside `local-files.js` calls the old name):
+#### 3.3 Workflow
 
-- true when `file.type` starts with `audio/` or `video/`;
-- otherwise true when the extension is on a broad list of audio and video extensions. This fallback is required, not optional: Windows and some mobile browsers report an empty MIME type for less common formats (`.opus`, `.mka`, `.ape`, `.wv`, `.mkv`, `.flv`, sometimes `.flac`).
+`.github/workflows/generate-tracks.yml`:
 
-Proposed list, kept as one constant (`MEDIA_EXT`, replacing `AUDIO_EXT`):
+- run `node scripts/generate-tracks.mjs`, then `node scripts/sync-cloudinary.mjs` with `CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}`;
+- also trigger on `workflow_dispatch`, so the owner can re-sync without touching audio (for example after changing the cloud name);
+- commit `data/tracks.json` and `assets/covers` with `[skip ci]` as today.
 
-- audio: `mp3 mp2 mpga m4a m4b aac ogg oga opus wav wave flac aif aiff aifc amr wma mka weba caf ac3 ape wv tta dsf au snd ra mid midi 3ga`
-- video: `mp4 m4v mov webm mkv avi wmv flv f4v mpg mpeg mpe m2v ts mts m2ts 3gp 3g2 ogv vob mxf asf`
+#### 3.4 Which copy plays, and the fallback
 
-Read the type as `file.type || ""` so the unit tests can keep passing plain `{ name, size }` objects.
+`config.json` gets `"bundled": { "primary": "cloudinary" }` (`"pages"` is the other value; absent means `"pages"`, so the tests, which stub `config.json` to `{}`, keep today's behaviour).
 
-### 3.2 `cloud-upload.js`
+- `app.js` `loadRepoTracks()` maps each repo track to `{ ...track, src: primary, mirror: other }`, where the Cloudinary URL is `deliveryUrls(cloud.publicId).src` (the `.mp3` rendition) and the Pages URL is the existing `src`. A track without `cloud` keeps `src` and gets no `mirror`.
+- `player.js` gets a second fallback next to the resolver one: a `mirrored` set of ids. In `fail()`, if the loaded track has a `mirror` and its id is not in `mirrored`, add it, reload the same track with `{ ...t, src: t.mirror }` and the same `autoplay`, and seek back to the last `currentTime` once the duration is known. Only when the mirror also fails does `onError` run, and the track is marked failed as today. The set is cleared when the playlist is reloaded.
+- The track object is never mutated (as with the resolver), so `audit.js` keeps logging the same id.
+- `ui.js` needs no change. The repo badge stays.
 
-- `validate()` becomes: not configured → error; `!isMediaFile(file)` → `"<name>" is not an audio or video file.`; over `maxBytes` → the existing size error.
-- Remove `DEFAULT_FORMATS` and the `allowedFormats` default.
-- Keep `allowedFormats` as an **optional restriction** for forks: when `config.json` supplies a non-empty array, the extension must also be in it (current message). When it is absent, any audio or video is accepted. This is one extra condition and keeps existing fork configs working.
+**Primary: Cloudinary (§20, decision 1).** The MP3 rendition is about a tenth of the WAV's size, starts faster, and is served from a CDN with range support; GitHub Pages stays as the fallback and as the copy that always exists. Cost: every repo play uses Cloudinary bandwidth (free plan: 25 credits a month, one credit = 1 GB), where today it uses GitHub Pages' soft 100 GB a month. At about 5 MB per play that is roughly 5,000 plays a month on the free plan before Pages takes over by failure, which it would do only on errors, not on quota warnings. So `config.json` ships with `bundled.primary: "cloudinary"`.
 
-### 3.3 `config.json`
+#### 3.5 What the audit log sees
 
-Delete the `allowedFormats` line so the live site accepts any audio or video. `maxBytes` (100 MB) is unchanged; it is the limit most videos will hit first, and the existing "larger than the 100 MB limit" row with its Keep button already covers that.
+`describe(track)` logs `url: t.src`, which becomes the primary URL. `play_error` is only sent when both copies fail. To see how often the fallback is used, `player.js` sets a new `state.via` (`"cloudinary"` / `"pages"`) and `audit.js` adds `host` to `play_start` and `play_end`. That is a new field, so it is added to the `SHAPES` whitelist in `collector/src/lib.js` at the same time (otherwise the collector silently drops it) and deployed before the site.
 
-### 3.4 `local-files.js`
-
-- `AUDIO_EXT` becomes `MEDIA_EXT`, the broad list from §3.1; `isAudioFile` becomes `isMediaFile`.
-- `describe(name)` strips the extension with a generic pattern (`/\.[a-z0-9]{1,5}$/i`) instead of the list, so a file accepted by MIME type alone does not keep its extension in the title.
-- `add()` is otherwise unchanged: `probe()` still rejects what the browser cannot decode, and the existing "Skipped N unsupported file(s)" toast covers it.
-
-### 3.5 `index.html`
-
-Widen the `#file` `accept` attribute to `audio/*,video/*` plus the same extension list, so the OS picker does not grey out files with unregistered MIME types. The drop overlay already reads "Drop audio or video files to add them". Add one sentence to the upload dialog's `.consent` paragraph: "Videos are played as audio only."
-
-### 3.6 Playing video as audio
-
-No playback code changes (§2). Three edge cases to handle or accept:
-
-- **Video with no soundtrack.** Cloudinary accepts the upload, but the `.mp3` rendition cannot be produced, so the track fails when first played and goes through the existing error path (`failed`, "can't be played… Skipping it"). Catch it at upload time instead: the upload response describes the file's streams, so `uploadTrack()` can reject with "This video has no audio track." before saving the record when the response reports no audio. The exact response field (`audio` being empty, or `is_audio`) should be confirmed from a real response before coding the check. Device-only: `probe()` succeeds on a silent video, so it would be added and play silence; accepted as is.
-- **Cover art.** `fl_waveform` is generated from the soundtrack and works the same for a video upload; if it does not load, `ui.js` already falls back to the coloured letter tile.
-- **Storage.** Cloudinary keeps the original video even though only the MP3 rendition is ever played. That is fine for a demo but uses storage credits faster than audio; see the optional console change in §3.8.
-
-### 3.7 What happens to a format nobody can decode
-
-Nothing new is needed; the existing flow already handles it:
-
-- Cloud: Cloudinary answers with an error, `runUploads()` shows its message with "You can keep the file on this device instead." and reveals the Keep button.
-- Device-only: `probe()` fails and the row says "This file can't be played in this browser." Browsers decode far fewer containers than Cloudinary (typically MP4/MOV, WebM, Ogg, plus the common audio formats), so AVI, WMV, FLV or MKV will usually work only through the cloud path.
-
-So "any audio or video file" means the browser no longer pre-judges by extension. It cannot mean every file will play: Cloudinary decodes the common audio formats (MP3, AAC/M4A, OGG, Opus, WAV, FLAC, AIFF, AMR) and the common video containers (MP4, MOV, WebM, MKV, AVI, WMV, FLV, MPEG, 3GP), and exotic ones such as MIDI, APE or WMA may still be refused there. The list of what Cloudinary accepts should be confirmed against its current documentation or by a test upload before promising a specific format in the UI or README.
-
-### 3.8 Owner tasks (Cloudinary console, not code)
-
-1. **Required.** Open the `mixtape-unsigned` preset → Upload control → **Allowed formats** and either clear it or widen it to match. Until this is done the code change has no effect for the extra formats on the live site. The upload endpoint is `/video/upload`, so Cloudinary should still refuse non-media files, and the 100 MB preset limit remains the server-side guard against abuse. Clearing the format list does widen what an abuser of the public preset can store, which is the trade-off to accept here.
-2. **Optional.** To avoid storing whole videos, give the preset an incoming transformation that converts uploads to an audio format, so only the soundtrack is kept. Unsigned uploads cannot request this from the browser; it has to be set on the preset. `toRecord()` builds the playback URL from `public_id`, so it should keep working, but this changes what `res.secure_url` (stored as `original`) points to and needs a test upload before relying on it.
-
-## 4. Changes
+### 4. Changes
 
 | File | Change |
 |---|---|
-| `js/local-files.js` | `MEDIA_EXT` (broader, audio + video); null-safe `isMediaFile`; generic extension strip in `describe()`. |
-| `js/cloud-upload.js` | `validate()` uses `isMediaFile`; drop `DEFAULT_FORMATS`; `allowedFormats` optional; `uploadTrack()` rejects a video with no audio track (§3.6). |
-| `config.json` | Remove `allowedFormats`. |
-| `index.html` | Wider `accept` on `#file`; "Videos are played as audio only." in the upload dialog. |
-| `README.md`, `CLAUDE.md` | One line each: uploads accept any audio or video and play as audio; `allowedFormats` is an optional restriction. |
+| `scripts/sync-cloudinary.mjs` | New: hash, signed upload with eager MP3, write `cloud` into `tracks.json`; no-op without `CLOUDINARY_URL`. |
+| `scripts/generate-tracks.mjs` | Write `sha`; keep `cloud` only when the hash is unchanged. |
+| `package.json` | `"sync:cloud": "node scripts/sync-cloudinary.mjs"`. |
+| `.github/workflows/generate-tracks.yml` | Run the sync step with the secret; add `workflow_dispatch`. |
+| `config.json` | `bundled.primary`. |
+| `js/app.js` | Build `src` / `mirror` for repo tracks. |
+| `js/player.js` | `mirrored` fallback in `fail()`; `state.via`. |
+| `js/state.js` | `via: null`. |
+| `js/audit.js`, `collector/src/lib.js` | `host` on `play_start` / `play_end`. |
+| `README.md`, `CLAUDE.md` | Bundled songs have two copies; the sync step and its secret; track shape gains `sha`, `cloud`, `mirror`. |
 
-No change to `ui.js`, `player.js`, the engines, state, the audit log (`file.mime` is already logged as reported) or the collector. No element ids change.
+### 5. Tests
 
-## 5. Tests
+- Unit (`tests/unit/sync-cloudinary.test.js`): the signature string for a known set of parameters; skip when `cloud.sha` matches; the request body has the `mixtape-repo` tag and never `mixtape-public`; missing `CLOUDINARY_URL` exits cleanly. The upload function takes an injected `fetch`, like the resolver's injected lookup.
+- Unit: `generate-tracks` keeps `cloud` for an unchanged hash and drops it for a changed one (factor the merge into an exported function).
+- Browser (`tests/smoke.spec.js` or a new `tests/bundled.spec.js`), with `config.json` stubbed to `{ bundled: { primary: "cloudinary" }, cloudinary: { cloudName: "test" } }` and `data/tracks.json` stubbed to a track with `cloud`:
+  - `res.cloudinary.com/.../mixtape/repo/...mp3` routed to `tests/fixtures/tone.wav` → it plays from Cloudinary;
+  - that route answering 404 → the track still plays (from the Pages URL, routed to the same fixture), is not in the failed list, and no toast appears;
+  - both routes failing → the existing "can't be played" toast and skip.
+- The existing smoke tests keep passing unchanged with `config.json` stubbed to `{}`.
 
-Unit, `tests/unit/cloud-upload.test.js` (update "validate enforces format and size"):
+### 6. Verification
 
-- accepts `song.MP3`, `voice.amr`, `take.aiff`, `clip.mkv`, `old.AVI` with no `type`;
-- accepts `{ name: "recording", type: "audio/x-whatever" }` and `{ name: "clip", type: "video/x-matroska" }` (MIME alone, no extension);
-- rejects `notes.txt` and `{ name: "photo.png", type: "image/png" }` with "not an audio or video file";
-- still rejects an oversize file;
-- with `allowedFormats: ["mp3"]` configured, `clip.mkv` is rejected and `song.mp3` passes.
+1. **Spike before coding the eager step:** upload `majboor.wav` by hand in the Cloudinary console and request `/video/upload/<id>.mp3`. Note whether the first request works or answers 423 (still processing), how long the eager rendition takes, and its size.
+2. `npm run test:unit`, `npm test`.
+3. After merging: add the `CLOUDINARY_URL` secret, run the workflow with `workflow_dispatch`, check the commit adds `cloud` to both tracks, and check both resources in the console under `mixtape/repo` with the `mixtape-repo` tag only.
+4. On the live site: the network panel shows the `.mp3` from `res.cloudinary.com`; with that host blocked in DevTools the song still plays from `assets/audio/`.
 
-Browser, `tests/upload.spec.js` (Cloudinary stays stubbed):
+### 7. Out of scope
 
-- upload the tone fixture as a video, `setInputFiles("#file", { name: "clip.mkv", mimeType: "video/x-matroska", buffer })`: no error row, Upload enabled, one request reaches the stub, the track appears with the Cloud badge, its `src` ends in `.mp3`, clicking it plays (`#play` becomes Pause) and `#cover` has an empty `data-embed` (no video surface);
-- the stub answers an upload with a response that reports no audio stream: the row shows "no audio track", the Keep button appears and no track is added;
-- a `notes.txt` file: error row, Upload disabled, no request sent.
-
-Existing tests keep passing as written; only the unit assertion on the old "not a supported format" message changes.
-
-## 6. Verification
-
-```bash
-npm run test:unit
-npx playwright test tests/upload.spec.js
-npm test
-```
-
-After the console change in §3.8, manual checks on the live preset with a real AIFF or AMR file, an MKV or AVI video, and a video with no soundtrack: the first two upload, appear in the playlist and play as audio (the `.mp3` rendition, waveform cover, no picture); the third is refused with the "no audio track" message. Note that `npm run serve` on port 8000 writes to the live audit log unless `audit.endpoint` is blanked locally.
-
-## 7. Out of scope
-
-- The repo track generator (`scripts/generate-tracks.mjs`), which scans `assets/audio/` for `.mp3 .ogg .m4a .wav` only.
-- Raising the 100 MB size limit.
-- Showing the picture of an uploaded video; uploads are audio-only by design.
-- Transcoding in the browser for formats neither Cloudinary nor the browser can decode.
-- Direct media links ("Add link"), which are already probed rather than filtered by extension.
+- Removing the WAVs from the repository or converting them to MP3. With Cloudinary as primary, the Pages copy is only a fallback, so a smaller file there would be reasonable later, but it changes the files the owner committed.
+- Deleting old `mixtape/repo/*` versions after a file is replaced. They stay until the owner deletes them in the console; a cleanup step can be added to the sync script later (it already has signed credentials).
+- Moving visitor uploads or the shared list to GitHub Pages: not possible from the browser.
 
 ---
 
-# Plan: play linked videos as audio only, and keep ads from being heard
+## Part 2. Keep every uploaded song in Cloudinary
 
-## 1. Goal
+### 8. Goal
 
-For a link track that comes from a video service, Mixtape shows no video: the cover slot shows the track's artwork like any other song, and only the audio is heard. Advertisements that the provider inserts are skipped automatically where that is possible, and silenced automatically where it is not.
+A song a visitor adds from their device ends up in Cloudinary, not only in the browser. Device-only storage remains a temporary state for when an upload cannot happen (no network, cloud upload switched off, a failed upload), and the visitor can move those songs to Cloudinary later. The owner can see every upload without opening the Cloudinary console.
 
-## 2. Current behaviour
+### 9. Current behaviour
 
-| Provider | Engine | Picture today | Ads today |
-|---|---|---|---|
-| YouTube | `engines/youtube.js`, IFrame Player API | Shown. `ui.js` lists it in `EMBEDDED`, so `#cover` gets `data-embed="youtube"` and `css/style.css` line 69 stretches `#embed` over the cover slot. | YouTube plays its own pre-roll and mid-roll ads inside the iframe, with sound. |
-| Spotify | `engines/spotify.js`, embed iFrame API | Shown (Spotify's own player card, 352 px). | Decided by Spotify and the visitor's account. |
-| Vimeo | `engines/vimeo.js` | Already hidden: `#embed` stays 1 px, opacity 0. | None in the embed. |
-| SoundCloud | `engines/soundcloud.js` | Already hidden, same way. | Rare in the widget. |
-| Direct links, uploads, repo tracks | `engines/html-audio.js` | Never shown (`new Audio()` decodes the soundtrack only). | None. |
+- With `cloudinary.cloudName` set (it is), choosing, dropping or pasting files opens `#upload-dialog`, and `cloud.uploadTrack()` uploads each one unsigned to `mixtape/` with the tag `mixtape`, then saves a URL-track record (`provider: "cloudinary"`, id `cloud-<public_id>`) in IndexedDB `url-tracks`.
+- When an upload fails, the row offers "Keep on this device" (`.keep`), which stores the Blob in IndexedDB `local-tracks`. That song then lives only in that browser, and nothing later offers to upload it. Songs added before cloud upload existed are in the same state.
+- The record of which songs a visitor uploaded is only in that visitor's IndexedDB. Clearing site data loses the list; the files stay in Cloudinary, but nothing links them to anyone except the audit log (`track_add` carries `url`, `externalId`, `fileName`, `bytes`, `mime`).
+- Removing a cloud track from the playlist deletes only the IndexedDB record; the file stays in Cloudinary (unsigned clients cannot delete).
+- `maxBytes` is 100 MB, so Cloudinary's single-request limit is never reached, but a 100 MB upload over a mobile connection is one request that restarts from zero on any drop.
 
-So the work is almost entirely about YouTube. Two facts limit what the page can do there:
+### 10. Design
 
-- **The player is a cross-origin iframe.** Page JavaScript cannot read or click anything inside it. There is no way to press "Skip ad", remove the ad, or block the ad request from `ui.js` or an engine. The IFrame API has no ad events and no skip call.
-- **The YouTube API terms forbid both things this plan asks for.** They require the player to stay visible (at least 200 × 200 px, not covered) and forbid blocking or interfering with ads. The header comment in `youtube.js` and `CLAUDE.md` record the visibility rule as a constraint. Going ahead means knowingly dropping it on a public site; the realistic consequence is YouTube refusing to play embeds for the site's origin. This is the owner's call (§8).
+#### 10.1 Failed uploads: retry before keeping on the device
 
-## 3. Design
+In the upload dialog, a failed row gets "Try again" next to "Keep on this device". A network failure (`xhr.onerror`, timeout) is retried once automatically after 3 s before the row shows the error. A 4xx from Cloudinary (too large, wrong format, preset refusal) is not retried.
 
-Two phases. Phase 1 is client-only, ships on GitHub Pages, and delivers "no picture" fully and "ads" partly (silenced, not skipped). Phase 2 is the only way to get real ad-free audio, needs a server, and is optional.
+#### 10.2 Move device-only songs to Cloudinary
 
-### 3.1 Phase 1a: hide the YouTube picture
+- `local-files.js` records stay as they are; the playlist row for a `source: "local"` track gets a cloud button (`.up`, `aria-label` "Upload to cloud") next to `.rm` when cloud upload is enabled.
+- After the playlist loads, if any device-only tracks exist and cloud upload is enabled, a toast says "N songs are only saved in this browser" with an "Upload them" action that opens `#upload-dialog` pre-filled with those Blobs and their saved titles and artists.
+- On success, `ui.js` replaces the track in place: save the URL record, delete the `local-tracks` record, and call `playlist.setTracks` with the new track at the old index. If the replaced track is the current one, keep `position` but do not interrupt playback: the new id differs, so `player.js` would reload it; instead, defer the replacement of the current track until it ends or the visitor moves on. The audit log records this as `track_remove` + `track_add` (the `track_add` has `file` details), which is accurate.
 
-Keep the iframe where it is and at full size, and put the artwork on top of it, rather than shrinking it to 1 px. A full-size iframe keeps the browser treating it as an on-screen player (hidden or tiny cross-origin frames are the first thing browsers throttle), and it keeps `data-embed="youtube"` on `#cover`, so the existing tests and the 280 px cover rule are untouched.
+There is no automatic background upload of device songs: it would spend the visitor's data without asking.
 
-- `config.json`: new block `"playback": { "hideVideo": true, "muteAds": true }`. Both default to `false` when absent, so forks and the tests (which stub `config.json` to `{}`) keep today's behaviour.
-- `app.js` passes `config.playback` to `initUI` and to `player.init`.
-- `ui.js` `renderTrack()`: when `hideVideo` is on and the track is YouTube, set `#cover` `data-audio-only=""`.
-- `css/style.css`: `.cover[data-audio-only] .embed{opacity:0;pointer-events:none}` and an override so `#cover-img` / `#cover-letter` stay displayed. YouTube tracks already carry a thumbnail in `track.cover` (`url-tracks.js` falls back to `i.ytimg.com/vi/<id>/hqdefault.jpg`).
-- `youtube.js` `playerVars`: `controls: 0`, since the controls can no longer be reached. Mixtape's own play, seek and volume controls already drive the player through the API.
+#### 10.3 Resumable uploads for large files
 
-**Tap-to-start fallback.** Mobile browsers may refuse `playVideo()` when the tap happened on Mixtape's button instead of inside the iframe. Today the visitor can tap the visible player; hidden, they would be stuck. So: if a play request has not produced a `PLAYING` state within 4 s, the engine calls `handlers.onBlocked()` plus a new `handlers.onReveal(true)`; `player.js` mirrors it into a new state field `reveal`, and `ui.js` drops `data-audio-only` while it is set, showing the player with a toast "Tap the player to start". The first `PLAYING` event clears it and the artwork returns.
+Above 20 MB, `cloud.upload()` sends the file in 20 MB chunks with Cloudinary's chunked upload protocol (`X-Unique-Upload-Id` plus `Content-Range` on each request, same unsigned endpoint and preset). A dropped connection retries only the current chunk, up to three times. Progress is reported across chunks as today. Files at or below 20 MB keep the single request.
 
-Spotify stays visible. Its card is not a video, its volume control exists only inside the embed (`#vol-hint`), and logging in happens there.
+#### 10.4 Make each upload traceable to an uploader
 
-### 3.2 Phase 1b: silence YouTube ads
+When auditing is enabled, `cloud.upload()` adds `visitor=<visitor id>` to the upload's `context` (alongside `caption` and `alt`), so the owner can find a visitor's files in the console and erase them on request. With auditing off, nothing is added. The audit log's `track_add` already holds the file name, size, type and URL; Part 3's Uploads view (§17) lists them.
 
-Since an ad cannot be skipped from outside the iframe, detect it and mute it.
+#### 10.5 Owner deletion of an uploaded file
 
-- **Detection (must be confirmed by the spike in §4 step 1).** Candidates, all readable through the API: `player.getVideoData().video_id` differs from `track.externalId`; `getDuration()` differs from the content duration by more than a few seconds; the player state stays `UNSTARTED` (-1) or `BUFFERING` while audio is audible. The engine keeps an `inAd` flag from whichever signal proves reliable, checked in the existing 250 ms poll and in `onStateChange`.
-- **While `inAd`:** call `player.mute()` regardless of the user's volume; do not forward `onTime` / `onDuration` (so the seek bar does not jump and the audit log's listening time and `play_end` position are not polluted by ad time); report `handlers.onAd(true)`, mirrored into state as `ad`, and `ui.js` shows a hint next to `#preview-hint`: "Ad playing (muted)".
-- **When the ad ends:** restore the user's volume and mute setting through the existing `applyVolume()`, clear `ad`, resume forwarding time.
-- **If no signal is reliable:** fall back to muting from `load()` until the first `PLAYING` state whose `getCurrentTime()` is advancing on the right video. This covers pre-rolls only; mid-rolls would be heard.
-- **Skippable ads.** The hint gets a "Show player" button that sets `reveal`, so the visitor can click YouTube's own Skip button; the artwork returns when the ad ends. Unskippable ads are waited out in silence.
+Deleting a Cloudinary resource needs the API secret, so it cannot happen in the browser. The admin console Worker from Part 3 (`mixtape-admin`, §17.1) gets the secret as a Worker secret (`npx wrangler secret put CLOUDINARY_URL -c wrangler.admin.toml`) and a route `DELETE /api/uploads/<public_id>`, reachable only after email sign-in, that calls Cloudinary's destroy API with `resource_type: video` and `invalidate: true`. It refuses any public id outside `mixtape/` and inside `mixtape/repo/` (bundled songs are managed by Part 1). The console's Uploads tab calls it, with a confirmation. The public `mixtape-audit` Worker does not get the secret.
 
-What this does not do: the ad still loads and still takes its time. It is muted, not blocked. That is the ceiling for client-side code.
+Visitors still cannot delete files from Cloudinary; removing a track from their playlist stays a playlist-only action, and the dialog copy says so.
 
-### 3.3 Phase 2 (optional): a resolver, for true ad-free audio
+#### 10.6 Cloudinary console (owner tasks, not code)
 
-The only way to hear a YouTube track with no ad and no video at all is to not use the embed: a server finds the video's audio-only stream and the existing `html-audio` engine plays it as a direct URL.
+- Upload preset `mixtape-unsigned`: confirm `folder = mixtape`, a maximum file size matching `maxBytes`, and "Use filename" off, so a visitor cannot choose a public id inside `mixtape/repo/`. Also confirm that context is allowed on unsigned uploads (needed for §10.4).
+- Keep "Resource list" restricted to the `mixtape-public` tag being readable, as today; the `mixtape` and `mixtape-repo` lists must not be public.
 
-- A separate deployment (`resolver/`, like `collector/`), never imported by the site; `config.json` gets `playback.resolver: "<url>"`. When it is set, `player.js` `providerOf()` routes YouTube tracks to `html-audio` with `src = <resolver>/v1/audio?id=<externalId>`; when the resolver fails, it falls back to the embed engine from Phase 1.
-- It cannot be a plain Cloudflare Worker. Finding the stream needs `yt-dlp` or equivalent (signature deciphering changes often), and stream URLs are tied to the requesting IP and expire, so the server must also proxy the audio bytes with Range support. That means a small VPS or container, real bandwidth, and regular breakage whenever YouTube changes its player.
-- This is extraction of content from YouTube, which its terms prohibit outright, and on a public site it invites blocking of the server's IP and complaints to the host. Recommendation: do not build it for the live site. If it is wanted for personal use, run it privately and point a local `config.json` at it.
-
-SoundCloud, Vimeo and Spotify are not covered: the first two have no ad problem worth solving, and Spotify streams are DRM-protected.
-
-## 4. Changes (Phase 1)
-
-Steps in order:
-
-1. **Spike, no commit.** With `npm run serve` (audit endpoint blanked locally), play two or three monetised YouTube videos and log `getPlayerState()`, `getVideoData()`, `getDuration()` and `getCurrentTime()` every 250 ms through a pre-roll and a mid-roll. Also try the hidden player on Android Chrome and iOS Safari. Pick the detection signal and confirm whether the tap-to-start fallback is needed. If no signal works, Phase 1b shrinks to the pre-roll fallback.
-2. Implement:
+### 11. Changes
 
 | File | Change |
 |---|---|
-| `config.json` | Add `playback.hideVideo` and `playback.muteAds`. |
-| `js/app.js` | Pass `config.playback` to `initUI` and `player.init`. |
-| `js/state.js` | New fields `ad: false`, `reveal: false`. |
-| `js/player.js` | `onAd` and `onReveal` handlers in `make()`; reset both in `sync()` on track change; pass options to the YouTube factory. |
-| `js/engines/youtube.js` | `controls: 0` when hidden; `inAd` detection, mute and restore; suppress time during ads; play-request timeout calling `onBlocked` / `onReveal`. Update the header comment. |
-| `js/ui.js` | `data-audio-only` on `#cover`; ad hint with "Show player"; honour `state.reveal`. |
-| `css/style.css` | The `data-audio-only` rules. |
-| `index.html` | `#ad-hint` element; adjust the YouTube wording in the page copy. |
-| `README.md`, `CLAUDE.md` | YouTube is audio-only with muted ads when `playback` is set; replace the "must stay visible" statement with the decision from §8; `onAd` / `onReveal` in the engine handler list. |
+| `js/cloud-upload.js` | Chunked upload above 20 MB; one automatic retry on network failure; `visitor` in `context` when auditing is on; `uploadBlob(record)` for moving a device song. |
+| `js/ui.js` | "Try again" on failed rows; `.up` row button; the device-songs toast and pre-filled dialog; in-place replacement with deferral for the current track. |
+| `index.html`, `css/style.css` | The `.up` button and its icon; dialog copy about removal. |
+| `js/local-files.js` | `get(id)` returning the stored Blob and metadata. |
+| `collector/src/admin-worker.js` (Part 3) | `DELETE /api/uploads/<public_id>` (signed destroy) behind the email sign-in. |
+| `collector/README.md`, `README.md`, `CLAUDE.md` | The `CLOUDINARY_URL` Worker secret; device songs can be moved to the cloud; the new ids `.up`. |
 
-No change to `url-tracks.js`, `playlist.js`, the other engines or the collector. `audit.js` needs nothing as long as ad time is not forwarded; no new event is logged.
+### 12. Tests
 
-## 5. Tests
+- Unit (`tests/unit/cloud-upload.test.js`): chunk boundaries and `Content-Range` headers for a 45 MB file; `context` contains `visitor=` only when auditing is enabled; the context escaping still applies.
+- Unit (`tests/unit/collector.test.js`): the public-id guard accepts `mixtape/abc` and refuses `mixtape/repo/x`, `other/x` and path tricks such as `mixtape/../x`.
+- Browser (`tests/upload.spec.js`, with `api.cloudinary.com` routed):
+  - first request aborted, second succeeds → the track is added as a cloud track and no error shows;
+  - a 400 → "Try again" and "Keep on this device" both show; "Try again" with the route now succeeding adds the cloud track;
+  - a device-only track (added with cloud upload disabled, then reloaded with it enabled) shows `.up`; clicking it uploads, the row keeps its position, the badge changes from device to cloud, and `local-tracks` no longer holds it;
+  - the toast for device-only songs appears once per load and opens the dialog with those files;
+  - a large generated Blob produces chunked requests with consecutive `Content-Range` values.
 
-`tests/links.spec.js`, extending the fake `window.YT` (it already has `getDuration()` and `PlayerState`); add `getVideoData()`, `mute()` / `unMute()` recording, and a way to put the fake into an "ad" state:
+### 13. Verification
 
-- with `config.json` stubbed to `{ playback: { hideVideo: true } }`: a YouTube track gives `#cover` both `data-embed="youtube"` and `data-audio-only`, `#cover-img` is visible, and `#embed` has opacity 0;
-- with `{}`: no `data-audio-only` (today's behaviour, existing assertions unchanged);
-- with `muteAds`: the fake enters the ad state → `mute()` was called, `#ad-hint` is visible, the seek bar does not move; the ad ends → the user's mute setting is restored and the hint is hidden;
-- "Show player" removes `data-audio-only` until the ad ends;
-- the fake never reaches `PLAYING` after a play request → `#play` returns to Play and the player is revealed.
+`npm run test:unit`, `npm test`. Then by hand against the real account: upload a 30 MB file on a throttled connection and drop the network mid-upload; move a device song to the cloud; check the `visitor` context in the console; delete an upload from the Part 3 page and confirm it is gone from the console and its URL returns 404 after cache invalidation.
 
-The 320 px smoke test and the Spotify tests must pass unchanged.
+### 14. Out of scope
 
-## 6. Verification
+- A server-side playlist per visitor (accounts, cross-device sync). The playlist remains per browser.
+- Letting visitors delete their own uploads from Cloudinary. It would need signed requests tied to an identity the site does not have.
+- Changing `allowUploaderShare`: shared-list membership stays an owner action in the console.
 
-```bash
-npm run test:unit
-npx playwright test tests/links.spec.js
-npm test
-```
+---
 
-In PowerShell, when port 8000 is taken: `$env:PORT = 8010; npx playwright test tests/links.spec.js`.
+## Part 3. Admin audit page with sign-in by admin email
 
-Manual, on the real YouTube player (the tests only see a fake): a monetised video with a pre-roll, one long enough for a mid-roll, a video with embedding disabled (existing error path), and the same on a phone. Check that nothing is heard during ads, the volume comes back afterwards, the seek bar and time are right after an ad, and the next track starts when the video ends.
+### 15. Goal
 
-## 7. Out of scope
+The owner opens an admin console, signs in with their admin email address, and can analyse the usage log (an overview of activity over time, the full history of any visitor, a searchable activity log, uploads, and errors) and upload songs to the shared playlist. Nobody without an allowed email can use it. Who opened the console and what they did there is itself logged. The existing token page keeps working alongside it, unchanged.
 
-- Blocking ad requests or skipping ads from page code: not possible across the iframe boundary.
-- Hiding the Spotify player or doing anything about Spotify ads.
-- A browser extension or user-script, which could skip ads but is not part of the site.
-- Phase 2, unless the owner opts in (§8).
+### 16. Current behaviour
 
-## 8. Decisions needed from the owner before coding
+- The collector Worker (`mixtape-audit`, Cloudflare D1) serves `GET /v1/admin/`, a static page in `collector/src/admin-page.js`. It asks for the shared `ADMIN_TOKEN`, keeps it in `sessionStorage`, and reads the token-protected `/v1/admin/*` routes. Anyone holding the token is an admin; there is no notion of who is signed in and no record of admin access.
+- Views are flat tables from the `QUERIES` map in `collector/src/index.js`: raw `sessions`, `events`, `tracks`, and `report/visitors`, `report/activity` (needs an IP or visitor), `report/links`, `report/top`, `report/plays` (needs a track). Filters are a date range, IP, visitor and track; at most 5,000 rows, CSV download, no paging, no charts, no totals.
+- `DELETE /v1/admin/visitors/<id>` erases one visitor, from curl only.
+- The data available: `sessions` (visitor, IP, location, device, browser, screen, language, time zone, referrer), `events` (`session_start`, `track_add`, `track_remove`, `play_start`, `play_end` with listened seconds and reason, `collection_item`, `play_error`), `tracks` (catalogue with play and add counts and listening time).
 
-1. **Accept the YouTube terms conflict?** Hiding the player and muting ads both break the YouTube API terms on a public site. If not accepted, the compliant version of this plan is: leave YouTube as it is, and recommend direct links or uploads for ad-free, picture-free playback, which already works.
-2. **Phase 2 resolver:** recommended no for the live site (§3.3).
+### 17. Design
 
-## 9. Status
+#### 17.1 Two ways in: the existing token, unchanged, and a new email sign-in
 
-The owner chose to go ahead with both phases. Both are implemented and covered by tests against fakes; neither has been run against the real YouTube.
+**The token stays as it is (§20, decision 3).** The `mixtape-audit` Worker, its `GET /v1/admin/` token page, the `/v1/admin/*` routes and `ADMIN_TOKEN` are not changed in behaviour, and curl scripts keep working exactly as in `collector/README.md`.
 
-| Part | State |
+**Email sign-in: Sign in with Google, checked by a second Worker (§20, decision 3).** No Cloudflare Zero Trust or Access is used. Only the existing Cloudflare account (Workers and D1) and a free Google OAuth client are needed.
+
+- A new Worker, `mixtape-admin`, deployed from the same `collector/` folder with its own config file `collector/wrangler.admin.toml` and entry `src/admin-worker.js`. It binds the **same D1 database** (`mixtape-audit`), so it reads the same log with no copying. It never accepts events and has no cron. Keeping it separate leaves `mixtape-audit` untouched and keeps the Cloudinary secret and the session secret off the public Worker that collects events.
+- The console's static files (§17.3) are public and contain no data, like today's token page. Every `/api/*` route needs a valid admin session, except the three sign-in routes below.
+
+**Sign-in flow.**
+
+1. The page loads Google Identity Services (`https://accounts.google.com/gsi/client`) and fetches `GET /api/auth/config`, which returns the Google client id (public, not a secret) and a fresh nonce. The nonce is also set as a short-lived cookie (`__Host-mixtape-nonce`, 5 minutes, `HttpOnly; Secure; SameSite=Strict`).
+2. It renders Google's "Sign in with Google" button with that client id and nonce. Google signs the admin in (its own screen, including two-step verification if the Google account has it) and hands the page an **ID token**, a signed JWT.
+3. The page sends it to `POST /api/auth/session`. The Worker accepts it only if all of these hold:
+   - the RS256 signature verifies against Google's public keys (`https://www.googleapis.com/oauth2/v3/certs`, cached for as long as Google's `Cache-Control` allows);
+   - `iss` is `accounts.google.com` or `https://accounts.google.com`;
+   - `aud` equals `GOOGLE_CLIENT_ID`;
+   - `exp` is in the future and `iat` is no more than 5 minutes old;
+   - `nonce` equals the nonce cookie (stops a token captured elsewhere from being replayed);
+   - `email_verified` is `true`;
+   - `email` is in `ADMIN_EMAILS` (compared case-insensitively).
+4. On success, the Worker clears the nonce cookie and sets the session cookie `__Host-mixtape-admin` = `<payload>.<signature>`, where the payload is `{ email, iat, exp }` (12 hours) and the signature is HMAC-SHA256 with `SESSION_SECRET` (WebCrypto). Cookie attributes: `HttpOnly; Secure; SameSite=Strict; Path=/`. On failure it answers 403 with a short reason, and the page shows "This Google account is not an admin".
+5. `POST /api/auth/logout` clears the cookie; the page also calls `google.accounts.id.disableAutoSelect()`.
+
+**Every other `/api/*` request** must carry a session cookie whose signature verifies and whose `exp` has not passed, and the email in it must still be in `ADMIN_EMAILS`. Removing an address from the secret therefore locks it out on its next request, and changing `SESSION_SECRET` signs everyone out. Requests that change something (`POST`, `DELETE`) must also have an `Origin` header equal to the Worker's own origin. Together with `SameSite=Strict`, that stops another site from submitting actions with the admin's cookie.
+
+The verification functions live in `lib.js` (`verifyGoogleIdToken(token, { jwks, clientId, nonce, now })`, `signSession`, `readSession`, `sameOrigin`) so they can be unit-tested with a key pair generated in the test. No JWT library is added; WebCrypto does RS256 and HMAC in Workers and in Node.
+
+**Worker settings** (`wrangler.admin.toml` and secrets):
+
+- `GOOGLE_CLIENT_ID`: plain var (it is public by design).
+- `ADMIN_EMAILS`: **Worker secret** (`npx wrangler secret put ADMIN_EMAILS -c wrangler.admin.toml`), comma-separated. A secret rather than a var so the address is not published in this public repository.
+- `SESSION_SECRET`: Worker secret, 32 or more random bytes.
+- `CLOUDINARY_URL`: Worker secret (§10.5, §17.6).
+
+**Google Cloud setup (owner task, once).** In the Google Cloud console, signed in with the admin Gmail account: create a project; configure the OAuth consent screen as External, with only the default `openid`, `email` and `profile` scopes, which need no Google review; create an OAuth client id of type "Web application" with these Authorized JavaScript origins: the `mixtape-admin` `workers.dev` address and `http://localhost:8788` (plus `http://localhost` if Google requires it for local use). No redirect URI is needed, because the button flow returns the token to the page. Copy the client id into `wrangler.admin.toml`.
+
+**Content Security Policy.** The console sends a CSP that allows scripts and frames from `https://accounts.google.com` and styles from `https://accounts.google.com/gsi/style`. Nothing else is external.
+
+**Shared code.** The `QUERIES` map, the query builder and the visitor erase move from `src/index.js` into a new module `src/queries.js` that both Workers import. For `mixtape-audit` this is a move with no behaviour change. (`src/index.js` and `src/admin-worker.js` may only export Worker handlers, so shared code cannot live in either entry file.) New views are added to `queries.js` and are therefore also reachable with the token under `/v1/admin/report/...`; the token page itself does not show them.
+
+**Not chosen:**
+- Cloudflare Access. It needs a Zero Trust organisation set up in the account, which the owner chose to skip.
+- An emailed one-time code built in the Worker. Sending mail needs a domain on Cloudflare with Email Routing, which this deployment does not have, or another outside email service.
+
+#### 17.2 Who used the console
+
+New table `admin_log (id, at, email, ip, method, path, query, status)`, one row per request to `mixtape-admin`, including every sign-in attempt (accepted or refused, with the email the ID token named), written after the response is built (`ctx.waitUntil`). It is excluded from the retention purge and shown in an "Admin access" tab. Requests through the old token routes are not logged, as today.
+
+#### 17.3 Page structure
+
+The console is static files served by `mixtape-admin` with Workers static assets (`[assets] directory = "admin"`): `collector/admin/index.html`, `admin.js`, `admin.css`. Its data routes live under `/api/` on the same Worker, so there is no CORS. No framework and no build step, consistent with the site. Every value from the log is written with `textContent`; charts are inline SVG built with `createElementNS`. Times are stored in UTC and shown in the browser's time zone, with UTC in a tooltip. The old `src/admin-page.js` stays as the token page.
+
+Before sign-in the page shows only the "Sign in with Google" button. After sign-in, the header shows the signed-in email (`GET /api/me`), a date range picker (default: last 30 days) that applies to every tab, and "Sign out" (`POST /api/auth/logout`). When the session expires, the next `/api/*` call returns 401 and the page goes back to the sign-in button.
+
+Tabs:
+
+1. **Overview.** Totals for the range: visitors, new visitors, sessions, plays, listening hours, songs added, uploads, play errors. A daily chart of visitors and plays. Top 10 songs by plays and by listening time. Breakdown by provider, country, device type, browser. Each number links to the tab and filter that explains it.
+2. **Visitors.** The visitor list (`report/visitors`) with paging and sorting, plus first and last seen, total listening and number of songs added. Clicking a row opens the visitor's history.
+3. **Visitor history** (`?visitor=<id>`). Profile: first and last seen, all IPs and locations used, all devices, total sessions and listening time, top songs. Then a timeline grouped by session: each session's start time, device and location, and its events in order (song added, played for N s and why it stopped, errors, Spotify collection items), with track titles. Actions: CSV of the visitor's events; "Erase this visitor" (confirmation dialog naming the number of sessions and events).
+4. **Activity log.** Every event, newest first, filterable by type, provider, IP, visitor, track and free text on title or artist; keyset paging (`before=<received_at>,<id>`) instead of one large `LIMIT`, so scrolling back through the whole retention period stays cheap. CSV download of the filtered set.
+5. **Songs.** The catalogue (`report/top`) with plays, adds, listening time, and a drill-down per song: who played it (`report/plays`), daily plays chart, completion rate (`play_end` with reason `ended` against all `play_end`).
+6. **Uploads.** Every Cloudinary upload: visitors' (`track_add` events with `provider = 'cloudinary'`: when, file name, size, type, title, uploader with a link to their history) and the admin's own (§17.6). Each row has an inline audio preview, "Share with everyone" / "Stop sharing" (adds or removes the `mixtape-public` tag) and "Delete from Cloudinary" (§10.5), both with confirmation.
+7. **Upload songs.** §17.6.
+8. **Errors.** `play_error` grouped by track and message, with counts, last seen and affected visitors; and, after Part 1, how often bundled songs fell back from one host to the other (`host` on `play_end`).
+9. **Admin access.** `admin_log`.
+
+#### 17.4 Queries
+
+New entries in `QUERIES` (in `src/queries.js`), keeping the existing pattern (fixed SQL, whitelisted filters, bound parameters, `LIMIT`):
+
+| Route | What it returns |
 |---|---|
-| Phase 1a, hide the picture | Done as designed. `playback.hideVideo` is `true` in `config.json`. |
-| Phase 1b, mute ads | Done. `playback.muteAds` is `true`. The engine mutes while playback is wanted and the player reports `UNSTARTED` (-1) or a video id other than the track's. The `getDuration()` signal was dropped: YouTube tracks have no stored duration to compare with. |
-| Phase 2, resolver | Done: `resolver/` plus the routing and fallback in `player.js`. `playback.resolver` is set to `http://127.0.0.1:8790` in the working copy for local use; whether to commit it is the owner's decision. |
+| `report/overview` | One row of totals for the range. Built with one `env.DB.batch()` of five or six aggregate statements, so it stays a single round trip. |
+| `report/daily` | Per UTC day: visitors, sessions, plays, listened seconds. |
+| `report/breakdown?by=provider\|country\|device_type\|browser` | Counts per value; `by` is checked against a whitelist, never interpolated from input. |
+| `report/visitor?visitor=` | Profile aggregates for one visitor (needs `visitor`). |
+| `report/timeline?visitor=` | Events joined to sessions and tracks, ordered by session then `seq`. |
+| `report/uploads` | As in §17.3, tab 6, joined with the `admin_uploads` table (§17.6). |
+| `report/errors` | As in §17.3, tab 8. |
+| `admin/log` | `admin_log` rows (console only). |
 
-Differences from the text above:
+Keyset paging is added to the shared query builder as an optional `before` parameter for views that order by `received_at, id`. New index: `events (type, track_id, received_at)` for the songs and errors views. All views must keep to a handful of D1 queries per request.
 
-- **§4 step 1, the spike, was not done.** It needs real monetised videos and phones. The two ad signals are therefore unconfirmed; if YouTube reports neither during an ad, the ad is heard as before.
-- **§3.1 tap-to-start:** on the 4 s timeout the engine calls `onReveal` only, not `onBlocked`. A long pre-roll looks the same as a blocked start, and marking it paused would stop the next track from starting on its own. So `#play` keeps showing Pause while the player is revealed.
-- **§3.2 listening time:** the audit log measures wall-clock time while `state.playing` is true, so time spent in a muted ad still counts towards the track. Only the position is kept clean.
-- **§3.3:** checked by hand on 2026-11-17 with a real `yt-dlp`: several videos played and seeked in Edge through the resolver with no embed loaded. YouTube refuses a new stream URL for about 5 s, so the server waits for the URL's `available_at` time; a first play takes 10 to 15 s.
+#### 17.5 Privacy
 
-Still to do by hand (§6): play monetised videos with a pre-roll and a mid-roll on desktop, Android Chrome and iOS Safari, on the embed path (resolver off or failing).
+This part makes per-person history much easier to read: one click shows everything a visitor did, from where and on which device. The owner decided to keep the visitor notice and the privacy link off (`audit.notice: false`, `audit.privacyLink: false`; §20, decision 4), so visitors are not told about the log on the site. The erase action in tab 3 remains the way to honour a deletion request.
+
+#### 17.6 Uploading songs as the admin
+
+The signed-in admin can upload songs from the console, and they go straight into the shared playlist that every visitor sees.
+
+- The browser uploads the file **directly to Cloudinary**, not through the Worker, so large files do not pass through the Worker. Before each upload, `admin.js` asks `POST /api/upload-signature` for a signature. The Worker builds and signs the parameters with the API secret from `CLOUDINARY_URL`: `folder: mixtape/shared`, `tags: mixtape,mixtape-public,mixtape-admin`, `context: caption=<title>|alt=<artist>`, `timestamp`, and `eager: f_mp3` with `eager_async: true`. It returns them with the API key, never the secret. The browser cannot change a signed parameter without the upload being refused.
+- The form takes several files with title and artist for each (prefilled from the file name, like the visitor dialog), shows progress per file, and uses the chunked upload from §10.3 for files above 20 MB.
+- After each upload, `admin.js` sends `POST /api/uploads` with the public id, title, artist, size and type. The Worker records it in a new table `admin_uploads (public_id, at, email, title, artist, bytes, mime, shared)`, so the Uploads tab shows who uploaded what. The visitor log is not involved.
+- Visitors pick the song up through the existing `loadShared()` (Cloudinary's public list for the `mixtape-public` tag) on their next page load, with no site change. That list must be enabled in the Cloudinary console ("Resource list" under security settings). Without it, `loadShared()` returns an empty list silently, and admin uploads are stored but not shown to anyone.
+- The same signed route serves the Uploads tab's share and delete actions: `POST /api/uploads/<public_id>/share` and `DELETE /api/uploads/<public_id>`. Both refuse public ids outside `mixtape/` and inside `mixtape/repo/`.
+
+These are shared songs, not bundled ones. Bundled songs still come only from `assets/audio/` in git (Part 1); turning a console upload into a bundled song is out of scope.
+
+### 18. Changes
+
+| File | Change |
+|---|---|
+| `collector/src/queries.js` | New: `QUERIES`, the query builder (with keyset paging and the `by` whitelist), visitor erase; moved from `index.js`. |
+| `collector/src/index.js` | Import from `queries.js` instead of defining them. No behaviour change. |
+| `collector/src/admin-worker.js` | New Worker entry: `/api/auth/config`, `/api/auth/session`, `/api/auth/logout`; session cookie, admin email and `Origin` checks on every other `/api/*` request; the CSP header; `admin_log` writes, `/api/me`, `/api/report/*` and the raw tables, visitor erase, `/api/upload-signature`, `/api/uploads` (record, share, delete). Serves `admin/` as static assets. |
+| `collector/src/lib.js` | `verifyGoogleIdToken`, `signSession` / `readSession`, `sameOrigin`, the email allow-list check, Cloudinary request signing, the public-id guard. |
+| `collector/admin/` | New console page: `index.html`, `admin.js`, `admin.css`. |
+| `collector/wrangler.admin.toml` | New: name `mixtape-admin`, the same D1 binding, `[assets]`, `GOOGLE_CLIENT_ID`. Secrets (`ADMIN_EMAILS`, `SESSION_SECRET`, `CLOUDINARY_URL`) are set with `wrangler secret put`, never in the file. |
+| `collector/package.json` | `deploy:admin` (`wrangler deploy -c wrangler.admin.toml`) and `dev:admin`. |
+| `collector/schema.sql` | `admin_log` and `admin_uploads` tables; the new events index. Safe to re-run (`IF NOT EXISTS`). |
+| `collector/README.md` | Google Cloud OAuth client setup, the three secrets, deploying the console, its routes; the token page section unchanged. |
+| `CLAUDE.md` | Collector section: two Workers on one D1; the console, its Google sign-in and session cookie, the `ADMIN_EMAILS` and `SESSION_SECRET` secrets; the `textContent` rule applies to `admin.js` too. |
+
+No change to the site (`js/`, `index.html`) for this part, apart from the `host` field from Part 1.
+
+### 19. Tests and verification
+
+- Unit (`tests/unit/collector.test.js`): `verifyGoogleIdToken` with a key pair generated in the test (valid; wrong `aud`; wrong `iss`; expired; `iat` too old; bad signature; unknown key id; nonce mismatch; `email_verified` false; email not in the list; email case differences); `signSession` / `readSession` (round trip, tampered payload, tampered signature, expired, wrong secret); `sameOrigin`; the Cloudinary signature for a known parameter set; the public-id guard; the keyset helper; the `by` whitelist refusing anything else. The existing token tests pass unchanged.
+- Browser (`tests/admin.spec.js`): serve `collector/admin/index.html` through a Playwright route on a fake origin, route `/api/*` and `api.cloudinary.com` to canned responses, and route `accounts.google.com/gsi/client` to a fake `google.accounts.id` whose button calls the page's callback with a dummy credential. Check: before sign-in only the button shows and no `/api/report/*` call is made; the credential is posted to `/api/auth/session`; a 403 there shows "not an admin"; after sign-in the email shows; the overview totals and chart render; clicking a visitor opens their timeline grouped by session; a title containing `<img onerror>` is shown as text; erase asks for confirmation and sends the DELETE; an upload requests a signature, posts the signed fields unchanged to Cloudinary, then records it; a 401 from any data route returns to the sign-in button; "Sign out" posts to `/api/auth/logout`.
+- Local: `npx wrangler dev -c wrangler.admin.toml --port 8788 --var DEV_EMAIL:<address>`. With `DEV_EMAIL` set, `POST /api/auth/session` issues a session for that address without a Google token, but only for requests from localhost; it is never set in `wrangler.admin.toml`. Real Google sign-in also works locally once `http://localhost:8788` is an authorised origin on the OAuth client. Then use the local D1 filled by `npm run serve` with the endpoint pointed at `localhost:8787`.
+- Live: after deploying both Workers, sign in at the `mixtape-admin` address with the admin Google account (console opens); try another Google account (refused, and the attempt appears in `admin_log`); call `/api/report/overview` without the session cookie (401) and send a `DELETE` with a foreign `Origin` (403); confirm the token page at `mixtape-audit/v1/admin/` still works with the token and that visitors' events still arrive; upload a song from the console and see it in the site's shared list after a reload; check `admin_log` has the visits.
+
+### 20. Decisions (taken 2026-12-09)
+
+1. **Bundled songs primary host (§3.4):** Cloudinary MP3, with GitHub Pages WAV as the fallback.
+2. **Cloudinary secret (§3.1, §10.5):** `CLOUDINARY_URL` as a GitHub Actions secret for the bundled-song sync, and as a Worker secret on `mixtape-admin` for signed uploads, sharing and deletes. `mixtape-audit` does not get it.
+3. **Sign-in (§17.1):** the existing `ADMIN_TOKEN` page and routes stay exactly as they are. In addition, a new console with Sign in with Google, checked by its own Worker, for reading the audit log and uploading songs (§17.6). No Cloudflare Zero Trust organisation is created; only the existing Cloudflare account and a free Google OAuth client are used.
+4. **Visitor notice (§17.5):** stays off.
+5. **Admin email:** one address, a Google (Gmail) account, held only in the `ADMIN_EMAILS` Worker secret and not written in this repository.
