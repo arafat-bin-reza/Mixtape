@@ -5,7 +5,8 @@
     "artist": "Nabeel Shaukat Ali",
     "src": "assets/audio/alvida-alvida.wav",
     "duration": 241,
-    "source": "repo"
+    "source": "repo",
+    "sha": "a1a12d339308"
   },
   {
     "id": "majboor",
@@ -13,6 +14,7 @@
     "artist": "Sheheryar Rehan x Zoha Waseem",
     "src": "assets/audio/majboor.wav",
     "duration": 159,
-    "source": "repo"
+    "source": "repo",
+    "sha": "4f48b4aa53cc"
   }
 ]

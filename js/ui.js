@@ -22,12 +22,22 @@ let dragging = false, toastTimer, last = {}, hideVideo = false;
 // Providers whose player must stay visible; they render inside the cover slot.
 const EMBEDDED = new Set(["youtube", "spotify"]);
 
-export function toast(msg) {
+/** Shows a message. `action` ({ label, run }) adds a button (#toast-action) and keeps the toast up longer. */
+export function toast(msg, action) {
   const el = $("toast");
   el.textContent = msg;
+  el.classList.toggle("has-action", !!action);
+  if (action) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.id = "toast-action";
+    b.textContent = action.label;
+    b.onclick = () => { el.classList.remove("show"); action.run(); };
+    el.append(" ", b);
+  }
   el.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("show"), 6000);
+  toastTimer = setTimeout(() => el.classList.remove("show"), action ? 15000 : 6000);
 }
 
 function badgeFor(t) {
@@ -98,6 +108,15 @@ function renderList(s) {
       rm.setAttribute("aria-label", `Remove ${t.title}`);
       rm.innerHTML = '<svg class="i"><use href="#i-x"/></svg>';
       rm.onclick = () => removeTrack(t);
+      if (t.source === "local" && cloud.isEnabled() && !pendingMoves.has(t.id)) {
+        const up = document.createElement("button");
+        up.className = "btn up";
+        up.setAttribute("aria-label", "Upload to cloud");
+        up.title = `Upload ${t.title} to the cloud`;
+        up.innerHTML = '<svg class="i"><use href="#i-cloud"/></svg>';
+        up.onclick = () => uploadLocalTracks([t]);
+        li.append(up);
+      }
       li.append(rm);
     }
     ul.append(li);
@@ -105,6 +124,7 @@ function renderList(s) {
 }
 
 function render(s) {
+  applyPendingMoves(s);
   const t = s.tracks[s.order[s.position]];
   if (t?.id !== last.id) { last.id = t?.id; last.item = null; renderTrack(t); }
   if (s.item !== last.item) { last.item = s.item; renderHeading(t, s.item); }
@@ -158,7 +178,7 @@ async function removeTrack(t) {
 async function addFiles(files) {
   files = [...files];
   if (!files.length) return;
-  if (cloud.isEnabled()) openUploadDialog(files);
+  if (cloud.isEnabled()) openUploadDialog(fileItems(files));
   else await addLocal(files);
 }
 
@@ -180,13 +200,15 @@ function uploadRow(item) {
     '<div class="file"><b></b><small></small></div>' +
     '<div class="fields"><label>Title<input class="u-title" required></label><label>Artist<input class="u-artist"></label></div>' +
     '<progress max="1" value="0" hidden></progress><p class="status" aria-live="polite"></p>' +
-    '<button type="button" class="btn text ghost keep" hidden>Keep on this device only</button>';
+    '<div class="u-actions"><button type="button" class="btn text ghost retry" hidden>Try again</button>' +
+    '<button type="button" class="btn text ghost keep" hidden>Keep on this device only</button></div>';
   li.querySelector("b").textContent = item.file.name;
   li.querySelector("small").textContent = formatBytes(item.file.size);
   li.querySelector(".u-title").value = item.title;
   li.querySelector(".u-artist").value = item.artist;
-  if (item.error) { setStatus(li.querySelector(".status"), item.error, true); li.querySelector(".keep").hidden = false; }
+  if (item.error) { setStatus(li.querySelector(".status"), item.error, true); li.querySelector(".keep").hidden = !!item.replaces; }
   li.querySelector(".keep").onclick = () => keepLocal(item);
+  li.querySelector(".retry").onclick = () => retryUpload(item);
   return li;
 }
 
@@ -200,13 +222,15 @@ function uploadValues(item) {
 async function keepLocal(item) {
   const status = item.el.querySelector(".status");
   item.el.querySelector(".keep").hidden = true;
+  item.el.querySelector(".retry").hidden = true;
   const added = await addLocal([item.file], uploadValues(item));
   if (added.length) { item.done = true; setStatus(status, "Kept on this device only. It won't be available on other devices."); }
   else setStatus(status, "This file can't be played in this browser.", true);
 }
 
-function openUploadDialog(files) {
-  uploadQueue = files.map((file) => ({ file, ...local.describe(file.name), error: cloud.validate(file), done: false }));
+/** items: [{ file, title, artist, replaces? }]; `replaces` is the id of a device-only track being moved to the cloud. */
+function openUploadDialog(items) {
+  uploadQueue = items.map((item) => ({ ...item, error: cloud.validate(item.file), done: false }));
   const ul = $("upload-list");
   ul.replaceChildren(...uploadQueue.map((item) => (item.el = uploadRow(item))));
   const c = cloud.config();
@@ -219,6 +243,47 @@ function openUploadDialog(files) {
   $("upload-dialog").showModal();
 }
 
+const fileItems = (files) => files.map((file) => ({ file, ...local.describe(file.name) }));
+
+/** Uploads one dialog row. Returns true on success, "cancelled" when aborted, false on failure. */
+async function uploadItem(item, shared) {
+  const li = item.el, status = li.querySelector(".status"), prog = li.querySelector("progress");
+  const meta = uploadValues(item);
+  li.querySelectorAll("input").forEach((i) => (i.disabled = true));
+  li.querySelector(".retry").hidden = li.querySelector(".keep").hidden = true;
+  prog.hidden = false;
+  prog.value = 0;
+  setStatus(status, "Uploading…");
+  uploadAbort = new AbortController();
+  try {
+    const track = await cloud.uploadTrack(item.file, { ...meta, shared, signal: uploadAbort.signal, onProgress: (p) => (prog.value = p) });
+    item.done = true;
+    prog.value = 1;
+    setStatus(status, "Uploaded.");
+    if (item.replaces) await moveToCloud(item.replaces, track);
+    else addTracks([track]);
+    return true;
+  } catch (err) {
+    prog.hidden = true;
+    li.querySelectorAll("input").forEach((i) => (i.disabled = false));
+    if (err.cancelled) { setStatus(status, "Cancelled."); return "cancelled"; }
+    li.querySelector(".retry").hidden = false;
+    li.querySelector(".keep").hidden = !!item.replaces; // a moved song is already on this device
+    setStatus(status, item.replaces ? `${err.message} It is still saved in this browser.` : `${err.message} You can try again or keep the file on this device instead.`, true);
+    return false;
+  } finally {
+    uploadAbort = null;
+  }
+}
+
+function finishUploads() {
+  uploading = false;
+  uploadFinished = true;
+  const start = $("upload-start");
+  start.textContent = "Close";
+  start.disabled = false;
+}
+
 async function runUploads() {
   uploading = true;
   const start = $("upload-start");
@@ -228,32 +293,72 @@ async function runUploads() {
   let ok = 0;
   for (const item of uploadQueue) {
     if (item.done || item.error) continue;
-    const li = item.el, status = li.querySelector(".status"), prog = li.querySelector("progress");
-    const meta = uploadValues(item);
-    li.querySelectorAll("input").forEach((i) => (i.disabled = true));
-    prog.hidden = false;
-    setStatus(status, "Uploading…");
-    uploadAbort = new AbortController();
-    try {
-      const track = await cloud.uploadTrack(item.file, { ...meta, shared, signal: uploadAbort.signal, onProgress: (p) => (prog.value = p) });
-      item.done = true; ok++;
-      prog.value = 1;
-      setStatus(status, "Uploaded.");
-      addTracks([track]);
-    } catch (err) {
-      prog.hidden = true;
-      li.querySelectorAll("input").forEach((i) => (i.disabled = false));
-      li.querySelector(".keep").hidden = false;
-      if (err.cancelled) { setStatus(status, "Cancelled."); break; }
-      setStatus(status, `${err.message} You can keep the file on this device instead.`, true);
-    }
+    const r = await uploadItem(item, shared);
+    if (r === "cancelled") break;
+    if (r) ok++;
   }
-  uploadAbort = null;
-  uploading = false;
-  uploadFinished = true;
-  start.textContent = "Close";
-  start.disabled = false;
+  finishUploads();
   if (ok) toast(`Uploaded ${ok} file${ok > 1 ? "s" : ""} to the cloud.`);
+}
+
+async function retryUpload(item) {
+  if (uploading || item.done) return;
+  uploading = true;
+  $("upload-start").disabled = true;
+  const r = await uploadItem(item, $("upload-shared").checked);
+  finishUploads();
+  if (r === true) toast("Uploaded 1 file to the cloud.");
+}
+
+// ---------- Moving device-only songs to the cloud (plan.md §10.2) ----------
+
+// Replacing the current track waits until it stops being current, so playback is not interrupted.
+const pendingMoves = new Map(); // old track id -> new cloud track
+
+async function moveToCloud(oldId, track) {
+  await local.forget(oldId); // the stored copy goes now; its blob: URL stays alive until the swap
+  if (playlist.current()?.id === oldId) { pendingMoves.set(oldId, track); last.key = null; render(getState()); } // drops its .up button
+  else swapTrack(oldId, track);
+}
+
+function swapTrack(oldId, track) {
+  pendingMoves.delete(oldId);
+  local.revoke(oldId);
+  const tracks = getState().tracks;
+  if (!tracks.some((t) => t.id === oldId)) return;
+  const dup = tracks.some((t) => t.id === track.id);
+  playlist.setTracks(dup ? tracks.filter((t) => t.id !== oldId) : tracks.map((t) => (t.id === oldId ? track : t)));
+}
+
+function applyPendingMoves(s) {
+  if (!pendingMoves.size) return;
+  const cur = s.tracks[s.order[s.position]]?.id;
+  for (const [oldId, track] of pendingMoves) {
+    if (oldId !== cur) { swapTrack(oldId, track); return; } // swapTrack re-enters render through setState
+  }
+}
+
+async function uploadLocalTracks(tracks) {
+  const items = [];
+  for (const t of tracks) {
+    const rec = await local.get(t.id);
+    if (!rec?.blob) continue;
+    const file = rec.blob instanceof File ? rec.blob : new File([rec.blob], rec.title || "track", { type: rec.blob.type });
+    items.push({ file, title: rec.title || t.title, artist: rec.artist || t.artist, replaces: t.id });
+  }
+  if (items.length) openUploadDialog(items);
+  else toast("Those songs can't be read from this browser's storage.");
+}
+
+/** After the playlist loads: offers to move songs that only exist in this browser to the cloud. Once per page load. */
+export function offerCloudCopies() {
+  if (!cloud.isEnabled()) return;
+  const n = getState().tracks.filter((t) => t.source === "local").length;
+  if (!n) return;
+  toast(`${n} song${n > 1 ? "s are" : " is"} only saved in this browser.`, {
+    label: "Upload them",
+    run: () => uploadLocalTracks(getState().tracks.filter((t) => t.source === "local")),
+  });
 }
 
 // ---------- Adding links ----------

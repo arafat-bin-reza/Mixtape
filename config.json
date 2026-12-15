@@ -7,6 +7,9 @@
     "allowUploaderShare": false,
     "maxBytes": 104857600
   },
+  "bundled": {
+    "primary": "cloudinary"
+  },
   "playback": {
     "hideVideo": true,
     "muteAds": true

@@ -20,10 +20,25 @@ const resolverBase = () => (typeof options.resolver === "string" ? options.resol
 const resolves = (track) => track.provider === "youtube" && !!track.externalId && !!resolverBase() && !unresolved.has(track.id);
 const providerOf = (track) => (track.provider in factories && !resolves(track) ? track.provider : "direct");
 
+// Bundled songs carry a second copy in `mirror` (plan.md §3.4). If the primary copy fails, the same track is reloaded
+// from the mirror and resumes where it was; only a failure of both reaches onError. Kept for the page's lifetime,
+// so a copy that failed once is not retried for that track until the next page load.
+const mirrored = new Set();
+let resumeAt = null;
+const viaOf = (t, src) => (t.source !== "repo" ? null : /^https:\/\/res\.cloudinary\.com\//.test(src || "") ? "cloudinary" : "pages");
+
 function fail(e) {
   if (viaResolver && viaResolver === loadedId) {
     unresolved.add(viaResolver);
     viaResolver = loadedId = null;
+    sync(getState());
+    return;
+  }
+  const s = getState(), t = s.tracks[s.order[s.position]];
+  if (t && t.id === loadedId && t.mirror && !mirrored.has(t.id) && engine === html) {
+    mirrored.add(t.id);
+    resumeAt = { id: t.id, time: s.currentTime };
+    loadedId = null;
     sync(getState());
     return;
   }
@@ -36,7 +51,15 @@ function make(factory) {
   const live = () => engine === eng;
   Object.assign(handlers, {
     onTime: (t) => live() && setState({ currentTime: t }),
-    onDuration: (d) => live() && isFinite(d) && d > 0 && setState({ duration: d }),
+    onDuration: (d) => {
+      if (!live() || !isFinite(d) || d <= 0) return;
+      setState({ duration: d });
+      if (resumeAt && resumeAt.id === loadedId) { // back to where the failed copy stopped
+        const at = Math.min(resumeAt.time, d);
+        resumeAt = null;
+        if (at > 0) { eng.seek(at); setState({ currentTime: at }); }
+      }
+    },
     onPlay: () => live() && setState({ playing: true }),
     onPause: () => live() && setState({ playing: false }),
     onEnded: () => live() && callbacks.onEnded?.(),
@@ -81,8 +104,10 @@ function sync(s) {
     const direct = resolves(t);
     viaResolver = direct ? t.id : null;
     const eng = engineFor(t);
-    const src = direct ? { ...t, src: `${resolverBase()}/v1/audio?id=${encodeURIComponent(t.externalId)}` } : t;
-    setState({ currentTime: 0, duration: t.duration || 0, preview: false, item: null, ad: false, reveal: false, resolved: direct });
+    const src = direct ? { ...t, src: `${resolverBase()}/v1/audio?id=${encodeURIComponent(t.externalId)}` }
+      : t.mirror && mirrored.has(t.id) ? { ...t, src: t.mirror } : t;
+    if (resumeAt && resumeAt.id !== t.id) resumeAt = null;
+    setState({ currentTime: 0, duration: t.duration || 0, preview: false, item: null, ad: false, reveal: false, resolved: direct, via: viaOf(t, src.src) });
     applyVolume(getState());
     Promise.resolve()
       .then(() => eng.load(src, { autoplay: getState().playing }))

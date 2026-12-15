@@ -6,7 +6,7 @@ import * as local from "./local-files.js";
 import * as urlTracks from "./url-tracks.js";
 import * as cloud from "./cloud-upload.js";
 import * as audit from "./audit.js";
-import { initUI, toast } from "./ui.js";
+import { initUI, toast, offerCloudCopies } from "./ui.js";
 import { initMediaSession } from "./media-session.js";
 
 async function loadJson(path) {
@@ -14,8 +14,8 @@ async function loadJson(path) {
   if (!res.ok) throw new Error(res.status);
   return res.json();
 }
-async function loadRepoTracks() {
-  try { return await loadJson("data/tracks.json"); }
+async function loadRepoTracks(primary) {
+  try { return (await loadJson("data/tracks.json")).map((t) => cloud.withMirror(t, primary)); }
   catch { setState({ error: "Couldn't load the track list. Reload the page to try again." }); return []; }
 }
 const loadConfig = () => loadJson("config.json").catch(() => ({}));
@@ -54,11 +54,12 @@ player.init({
 initUI({ onPrev, onNext, playback: config.playback });
 initMediaSession({ play: player.play, pause: player.pause, prev: onPrev, next: onNext, seekTo: player.seek });
 
-const [repo, { tracks: mine, warning }, urls, shared] = await Promise.all([loadRepoTracks(), local.loadAll(), urlTracks.loadAll(), cloud.loadShared()]);
+const [repo, { tracks: mine, warning }, urls, shared] = await Promise.all([loadRepoTracks(config.bundled?.primary), local.loadAll(), urlTracks.loadAll(), cloud.loadShared()]);
 const own = new Set(urls.map((t) => t.externalId));
 const personal = [...mine, ...urls].sort((a, b) => (a.added ?? 0) - (b.added ?? 0));
 playlist.setTracks([...repo, ...shared.filter((t) => !own.has(t.externalId)), ...personal], saved.last);
 if (warning) toast(warning);
+else offerCloudCopies();
 audit.start();
 
 // Persist settings whenever they change.

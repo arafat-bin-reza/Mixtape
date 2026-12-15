@@ -51,8 +51,23 @@ export async function add(files, meta = {}) {
   return { added, rejected, unsaved };
 }
 
-export async function remove(id) {
+/** The stored record ({ id, title, artist, duration, added, blob }), or null. */
+export async function get(id) {
+  try { return (await tx(STORES.local, "readonly", (s) => s.get(id))) ?? null; } catch { return null; }
+}
+
+/** Releases the playable blob: URL of a track. Separate from forget() so a song moved to the cloud keeps playing. */
+export function revoke(id) {
   const url = urls.get(id);
   if (url) { URL.revokeObjectURL(url); urls.delete(id); }
+}
+
+/** Deletes the stored record only. */
+export async function forget(id) {
   try { await tx(STORES.local, "readwrite", (s) => s.delete(id)); } catch { /* already gone */ }
+}
+
+export async function remove(id) {
+  revoke(id);
+  await forget(id);
 }

@@ -12,7 +12,7 @@ const bytes = (v) => encoder.encode(JSON.stringify(v)).length;
 let cfg = null, visitor = null, session = null, seq = 0;
 let queue = [], stored = false, sending = false, healthy = true;
 let prev = null, tracksRef = null, failedRef = null;
-let pos = 0, dur = 0, preview = false;
+let pos = 0, dur = 0, preview = false, host = null; // host: which copy of a bundled song played (state.via)
 const clock = { on: false, since: 0, total: 0 };
 
 const uuid = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
@@ -123,7 +123,7 @@ function closeStretch(now) {
 }
 
 function endPlay(trackId, reason) {
-  emit("play_end", { trackId, reason, listenedSec: Math.round(clock.total / 100) / 10, positionSec: Math.round(pos * 10) / 10, durationSec: dur || undefined, preview: preview || undefined });
+  emit("play_end", { trackId, reason, listenedSec: Math.round(clock.total / 100) / 10, positionSec: Math.round(pos * 10) / 10, durationSec: dur || undefined, preview: preview || undefined, host: host || undefined });
   clock.total = 0;
 }
 
@@ -131,7 +131,7 @@ function onState(s) {
   try {
     const cur = s.tracks[s.order[s.position]];
     if (s.tracks === tracksRef && s.failed === failedRef && cur?.id === prev.currentId && s.playing === prev.playing && s.item === prev.item) {
-      pos = s.currentTime; dur = s.duration; preview = s.preview; // plain time tick: nothing to report
+      pos = s.currentTime; dur = s.duration; preview = s.preview; host = s.via; // plain time tick: nothing to report
       return;
     }
     const now = Date.now();
@@ -150,7 +150,7 @@ function onState(s) {
         case "track_remove": emit("track_remove", { trackId: e.trackId }); break;
         case "play_error": emit("play_error", { trackId: e.trackId, url: t && describe(t).url, message: s.error || undefined }); break;
         case "play_end": endPlay(e.trackId, e.reason); break;
-        case "play_start": if (t) emit("play_start", { ...describe(t), preview: s.preview, shuffle: s.shuffle, repeat: s.repeat }); break;
+        case "play_start": if (t) emit("play_start", { ...describe(t), preview: s.preview, shuffle: s.shuffle, repeat: s.repeat, host: s.via || undefined }); break;
         case "collection_item": {
           const n = ++seq; // reserve the slot now; the title arrives from oEmbed
           describeItem(e.itemUri).then((m) => emit("collection_item", { trackId: e.trackId, itemUri: e.itemUri, title: m.title || undefined }, n));
@@ -159,6 +159,7 @@ function onState(s) {
       }
     }
     if (next.currentId !== prev.currentId) { pos = 0; dur = 0; preview = false; clock.total = 0; }
+    host = s.via;
     prev = { ...next, started };
     tracksRef = s.tracks; failedRef = s.failed;
     clock.on = s.playing && started;

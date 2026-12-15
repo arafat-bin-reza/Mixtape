@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "generate": "node scripts/generate-tracks.mjs",
+    "sync:cloud": "node scripts/sync-cloudinary.mjs",
     "serve": "node scripts/serve.mjs 8000",
     "test:unit": "node --test \"tests/unit/*.test.js\"",
     "test:e2e": "playwright test",

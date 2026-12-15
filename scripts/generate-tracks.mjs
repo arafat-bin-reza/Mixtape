@@ -1,6 +1,7 @@
 // Usage: npm install && node scripts/generate-tracks.mjs
 import { readdir, writeFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { shortSha, carryCloud } from "./repo-tracks.mjs";
 
 const AUDIO = "assets/audio", COVERS = "assets/covers", OUT = "data/tracks.json";
 const EXT = new Set([".mp3", ".ogg", ".m4a", ".wav"]);
@@ -41,7 +42,8 @@ for (const file of files) {
     cover = `${COVERS}/${id}.${pic.format.includes("png") ? "png" : "jpg"}`;
     await writeFile(cover, pic.data);
   }
-  tracks.push({
+  const sha = shortSha(await readFile(path.join(AUDIO, file)));
+  tracks.push(carryCloud({
     id,
     title: common.title || saved.title || base.replace(/[-_]+/g, " "),
     artist: common.artist || saved.artist || "Unknown artist",
@@ -49,7 +51,7 @@ for (const file of files) {
     cover,
     duration: Math.round(meta.format?.duration || 0) || undefined,
     source: "repo",
-  });
+  }, sha, saved));
 }
 await writeFile(OUT, JSON.stringify(tracks, null, 2) + "\n");
 console.log(`Wrote ${tracks.length} tracks to ${OUT}`);

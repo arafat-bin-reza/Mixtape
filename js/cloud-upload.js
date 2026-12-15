@@ -2,6 +2,7 @@
 // Only the public cloud name and preset name are used; no API key or secret is ever needed in the browser.
 import * as urlTracks from "./url-tracks.js";
 import { isMediaFile } from "./local-files.js";
+import * as audit from "./audit.js";
 
 let cfg = null;
 
@@ -39,6 +40,18 @@ export function deliveryUrls(publicId, cloudName = cfg?.cloudName) {
   };
 }
 
+/**
+ * Bundled songs have a GitHub Pages copy (`src`) and, once the sync step has run, a Cloudinary copy (`cloud.publicId`).
+ * Returns the track with `src` set to the primary copy and `mirror` to the other (plan.md §3.4). `primary` is
+ * "cloudinary" or "pages" (the default). Without a Cloudinary copy or with cloud upload off, the track is unchanged.
+ */
+export function withMirror(track, primary = "pages") {
+  if (!cfg?.cloudName || !track.cloud?.publicId) return track;
+  const cloud = deliveryUrls(track.cloud.publicId).src;
+  return primary === "cloudinary" ? { ...track, src: cloud, mirror: track.src } : { ...track, mirror: cloud };
+}
+
+
 /** Maps a Cloudinary upload response to a URL track record. */
 export function toRecord(res, { title, artist }) {
   const { src, cover } = deliveryUrls(res.public_id);
@@ -49,19 +62,45 @@ export function toRecord(res, { title, artist }) {
   };
 }
 
-export function upload(file, { title, artist, shared = false, onProgress, signal } = {}) {
-  return new Promise((resolve, reject) => {
-    const fd = new FormData();
-    fd.append("file", file);
-    fd.append("upload_preset", cfg.uploadPreset);
-    if (cfg.folder) fd.append("folder", cfg.folder);
-    const tags = ["mixtape"];
-    if (shared && cfg.allowUploaderShare && cfg.sharedTag) tags.push(cfg.sharedTag);
-    fd.append("tags", tags.join(","));
-    fd.append("context", `caption=${escapeContext(title)}|alt=${escapeContext(artist)}`);
+// Files above CHUNK are sent in CHUNK-sized pieces with Cloudinary's chunked upload protocol (plan.md §10.3), so a
+// dropped connection costs one piece, not the whole file. Cloudinary needs every piece but the last to be >= 5 MB.
+export const CHUNK = 20 * 1024 * 1024;
+const RETRY_MS = 3000, CHUNK_TRIES = 3;
 
+/** Byte ranges for a file of `size` bytes, with the Content-Range header each piece carries. */
+export function chunkRanges(size, chunk = CHUNK) {
+  const out = [];
+  for (let start = 0; start < size; start += chunk) {
+    const end = Math.min(start + chunk, size) - 1;
+    out.push({ start, end, header: `bytes ${start}-${end}/${size}` });
+  }
+  return out;
+}
+
+/** The upload's context string. `visitor` (the audit visitor id) is added only when given (plan.md §10.4). */
+export function uploadContext({ title, artist, visitor }) {
+  let ctx = `caption=${escapeContext(title)}|alt=${escapeContext(artist)}`;
+  if (visitor) ctx += `|visitor=${escapeContext(visitor)}`;
+  return ctx;
+}
+
+function fields({ title, artist, shared, visitor }) {
+  const tags = ["mixtape"];
+  if (shared && cfg.allowUploaderShare && cfg.sharedTag) tags.push(cfg.sharedTag);
+  const f = { upload_preset: cfg.uploadPreset, tags: tags.join(","), context: uploadContext({ title, artist, visitor }) };
+  if (cfg.folder) f.folder = cfg.folder;
+  return f;
+}
+
+/** One request. Rejects with `network: true` for failures worth retrying, `cancelled: true` on abort. */
+function send(body, { headers = {}, onProgress, signal }) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(Object.assign(new Error("Cancelled."), { cancelled: true }));
+    const fd = new FormData();
+    for (const [k, v] of Object.entries(body)) fd.append(k, v);
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `https://api.cloudinary.com/v1_1/${cfg.cloudName}/video/upload`);
+    for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress?.(e.loaded / e.total); };
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
@@ -70,14 +109,47 @@ export function upload(file, { title, artist, shared = false, onProgress, signal
       }
       let msg = `Upload failed (${xhr.status}).`;
       try { msg = JSON.parse(xhr.responseText).error.message || msg; } catch { /* keep default */ }
-      reject(new Error(msg));
+      reject(Object.assign(new Error(msg), { network: xhr.status >= 500 }));
     };
-    xhr.onerror = () => reject(new Error("Network error during upload."));
-    xhr.ontimeout = () => reject(new Error("Upload timed out."));
+    xhr.onerror = () => reject(Object.assign(new Error("Network error during upload."), { network: true }));
+    xhr.ontimeout = () => reject(Object.assign(new Error("Upload timed out."), { network: true }));
     xhr.onabort = () => reject(Object.assign(new Error("Cancelled."), { cancelled: true }));
     signal?.addEventListener("abort", () => xhr.abort(), { once: true });
     xhr.send(fd);
   });
+}
+
+const wait = (ms, signal) => new Promise((resolve, reject) => {
+  const t = setTimeout(resolve, ms);
+  signal?.addEventListener("abort", () => { clearTimeout(t); reject(Object.assign(new Error("Cancelled."), { cancelled: true })); }, { once: true });
+});
+
+/** Sends with up to `tries` attempts; only network failures (and 5xx) are retried, never a 4xx. */
+async function withRetry(fn, tries, signal) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await fn(); }
+    catch (err) {
+      if (!err.network || attempt >= tries) throw err;
+      await wait(RETRY_MS, signal);
+    }
+  }
+}
+
+const uploadId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+export async function upload(file, { title, artist, shared = false, visitor = audit.isEnabled() ? audit.visitorId() : undefined, onProgress, signal } = {}) {
+  const body = fields({ title, artist, shared, visitor });
+  if (file.size <= CHUNK) return withRetry(() => send({ ...body, file }, { onProgress, signal }), 2, signal);
+  const id = uploadId();
+  let res;
+  for (const { start, end, header } of chunkRanges(file.size)) {
+    const piece = file.slice(start, end + 1);
+    const progress = (p) => onProgress?.((start + p * piece.size) / file.size);
+    res = await withRetry(
+      () => send({ ...body, file: piece }, { headers: { "X-Unique-Upload-Id": id, "Content-Range": header }, onProgress: progress, signal }),
+      CHUNK_TRIES, signal);
+  }
+  return res; // the last piece's response describes the whole file
 }
 
 /** True when the upload response describes a video stream and an empty audio stream. Responses without stream details pass. */
