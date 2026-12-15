@@ -43,3 +43,26 @@ CREATE TABLE IF NOT EXISTS tracks (  -- every link ever added or played, with de
   play_count INTEGER NOT NULL DEFAULT 0,
   listened_sec REAL NOT NULL DEFAULT 0
 );
+
+-- Admin console (plan.md §17.2, §17.6). Not touched by the retention purge.
+CREATE TABLE IF NOT EXISTS admin_log (  -- one row per /api request to mixtape-admin, sign-in attempts included
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,            -- server time, ms
+  email TEXT,                     -- signed-in admin, or the address a refused ID token named
+  ip TEXT NOT NULL,
+  method TEXT NOT NULL,
+  path TEXT NOT NULL,
+  query TEXT,                     -- query string, or the refusal reason for a failed sign-in
+  status INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS admin_log_at ON admin_log (at);
+
+CREATE TABLE IF NOT EXISTS admin_uploads (  -- songs the admin uploaded to the shared list from the console
+  public_id TEXT PRIMARY KEY,
+  at INTEGER NOT NULL,
+  email TEXT NOT NULL,
+  title TEXT, artist TEXT, bytes INTEGER, mime TEXT,
+  shared INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS events_type_track ON events (type, track_id, received_at);

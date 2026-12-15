@@ -1,8 +1,10 @@
 // Mixtape audit collector (plan.md Part D): a Cloudflare Worker writing to D1.
 // POST /v1/events is public and validated; the /v1/admin/* data routes need the ADMIN_TOKEN secret.
+// The views themselves live in queries.js, shared with the admin console Worker (admin-worker.js).
 // Pure helpers live in lib.js: a Worker entry module may only export handlers.
 import { MAX_BODY, parseBatch, parseUA, toCsv } from "./lib.js";
 import { ADMIN_PAGE } from "./admin-page.js";
+import { runView, hasView, eraseVisitor } from "./queries.js";
 
 const nul = (v) => v ?? null;
 const J = (path) => `json_extract(value, '$.${path}')`;
@@ -103,54 +105,6 @@ async function sameToken(a, b) {
   return d === 0;
 }
 
-/** Milliseconds from a number or a date. A bare end date covers that whole day. */
-function when(v, end = false) {
-  if (v == null || v === "") return null;
-  if (/^\d+$/.test(v)) return Number(v);
-  const t = Date.parse(v);
-  if (isNaN(t)) return null;
-  return end && /^\d{4}-\d\d-\d\d$/.test(v) ? t + 86399999 : t;
-}
-
-/** Raw tables and the four views of plan.md section 36. `need` lists filters of which at least one is required. */
-const QUERIES = {
-  sessions: { sql: "SELECT * FROM sessions /*where*/ ORDER BY started_at DESC", time: "started_at", filters: { ip: "ip", visitor: "visitor_id" } },
-  events: {
-    sql: "SELECT * FROM events /*where*/ ORDER BY received_at DESC, id DESC", time: "received_at",
-    filters: { ip: "ip", visitor: "visitor_id", track: "track_id", session: "session_id", type: "type" },
-  },
-  tracks: {
-    sql: "SELECT * FROM tracks /*where*/ ORDER BY last_seen_at DESC", time: "first_seen_at",
-    filters: { track: "track_id", provider: "provider", visitor: "first_visitor_id", ip: "first_ip" },
-  },
-  "report/visitors": {
-    sql: "SELECT s.visitor_id, s.ip, s.country, s.city, s.browser, s.os, s.device_type, s.device_model, s.screen, COUNT(DISTINCT s.id) AS sessions, " +
-      "ROUND(COALESCE(SUM(e.listened_sec), 0)) AS listened_sec, MIN(s.started_at) AS first_seen_at, MAX(s.last_seen_at) AS last_seen_at " +
-      "FROM sessions s LEFT JOIN events e ON e.session_id = s.id AND e.type = 'play_end' /*where*/ GROUP BY s.visitor_id, s.ip ORDER BY last_seen_at DESC",
-    time: "s.started_at", filters: { ip: "s.ip", visitor: "s.visitor_id" },
-  },
-  "report/activity": {
-    sql: "SELECT e.received_at, e.visitor_id, e.ip, e.type, e.track_id, t.title, t.artist, t.url, e.listened_sec, e.reason " +
-      "FROM events e LEFT JOIN tracks t ON t.track_id = e.track_id /*where*/ ORDER BY e.received_at DESC, e.seq DESC",
-    time: "e.received_at", filters: { ip: "e.ip", visitor: "e.visitor_id" }, need: ["ip", "visitor"],
-  },
-  "report/links": {
-    sql: "SELECT e.received_at, t.provider, t.title, t.artist, t.url, t.file_name, e.track_id, e.visitor_id, e.ip, s.country, s.city, s.browser, s.os, s.device_type " +
-      "FROM events e LEFT JOIN tracks t ON t.track_id = e.track_id LEFT JOIN sessions s ON s.id = e.session_id /*where*/ ORDER BY e.received_at DESC",
-    time: "e.received_at", filters: { ip: "e.ip", visitor: "e.visitor_id", track: "e.track_id" }, fixed: "e.type = 'track_add'",
-  },
-  "report/top": {
-    sql: "SELECT track_id, title, artist, provider, url, play_count, add_count, ROUND(listened_sec) AS listened_sec, first_seen_at, last_seen_at " +
-      "FROM tracks /*where*/ ORDER BY play_count DESC, listened_sec DESC",
-    time: "last_seen_at", filters: { track: "track_id", provider: "provider" },
-  },
-  "report/plays": {
-    sql: "SELECT e.received_at, e.visitor_id, e.ip, s.country, s.city, s.browser, s.os, s.device_type, e.listened_sec, e.reason " +
-      "FROM events e LEFT JOIN sessions s ON s.id = e.session_id /*where*/ ORDER BY e.received_at DESC",
-    time: "e.received_at", filters: { track: "e.track_id", ip: "e.ip", visitor: "e.visitor_id" }, need: ["track"], fixed: "e.type = 'play_end'",
-  },
-};
-
 async function admin(req, env, url) {
   const given = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
   if (!env.ADMIN_TOKEN || !given || !(await sameToken(given, env.ADMIN_TOKEN))) {
@@ -160,42 +114,17 @@ async function admin(req, env, url) {
   const del = /^\/v1\/admin\/visitors\/([A-Za-z0-9_-]{8,64})$/.exec(path);
   if (del) {
     if (req.method !== "DELETE") return new Response("Method not allowed", { status: 405 });
-    const r = await env.DB.batch([
-      env.DB.prepare("DELETE FROM events WHERE visitor_id = ?").bind(del[1]),
-      env.DB.prepare("DELETE FROM sessions WHERE visitor_id = ?").bind(del[1]),
-      env.DB.prepare("UPDATE tracks SET first_visitor_id = NULL, first_ip = NULL WHERE first_visitor_id = ?").bind(del[1]),
-    ]);
-    return Response.json({ visitor: del[1], events: r[0].meta.changes, sessions: r[1].meta.changes, tracks: r[2].meta.changes });
+    return Response.json(await eraseVisitor(env.DB, del[1]));
   }
   const name = path.slice("/v1/admin/".length);
-  const view = Object.hasOwn(QUERIES, name) ? QUERIES[name] : null;
-  if (!view) return new Response("Not found", { status: 404 });
+  if (!hasView(name)) return new Response("Not found", { status: 404 });
   if (req.method !== "GET") return new Response("Method not allowed", { status: 405 });
-
-  const q = url.searchParams, where = view.fixed ? [view.fixed] : [], args = [];
-  if (view.need && !view.need.some((p) => q.get(p))) return new Response(`Needs one of: ${view.need.join(", ")}`, { status: 400 });
-  const from = when(q.get("from")), to = when(q.get("to"), true);
-  if (from != null) { where.push(`${view.time} >= ?`); args.push(from); }
-  if (to != null) { where.push(`${view.time} <= ?`); args.push(to); }
-  for (const [param, col] of Object.entries(view.filters)) {
-    if (q.get(param)) { where.push(`${col} = ?`); args.push(q.get(param)); }
+  const r = await runView(env.DB, name, url.searchParams);
+  if (r.error) return new Response(r.error, { status: r.status });
+  if (url.searchParams.get("format") === "csv") {
+    return new Response(toCsv(r.rows), { headers: { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="${name.replace("/", "-")}.csv"`, "Cache-Control": "no-store" } });
   }
-  const limit = Math.min(Math.max(parseInt(q.get("limit"), 10) || 500, 1), 5000);
-  const sql = view.sql.replace("/*where*/", where.length ? "WHERE " + where.join(" AND ") : "") + " LIMIT ?";
-  const { results } = await env.DB.prepare(sql).bind(...args, limit).all();
-  // Readable UTC timestamps beside the millisecond columns.
-  const rows = results.map((r) => {
-    const out = {};
-    for (const [k, v] of Object.entries(r)) {
-      out[k] = v;
-      if (/_(at|ts)$/.test(k) && typeof v === "number") out[k.replace(/_(at|ts)$/, "_utc")] = new Date(v).toISOString();
-    }
-    return out;
-  });
-  if (q.get("format") === "csv") {
-    return new Response(toCsv(rows), { headers: { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="${name.replace("/", "-")}.csv"`, "Cache-Control": "no-store" } });
-  }
-  return Response.json(rows, { headers: { "Cache-Control": "no-store" } });
+  return Response.json(r.rows, { headers: { "Cache-Control": "no-store" } });
 }
 
 /** The admin page is a static shell with no data in it; every table it shows comes from the token-protected routes above. */

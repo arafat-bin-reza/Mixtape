@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Mixtape admin</title>
+<link rel="stylesheet" href="admin.css">
+<script type="module" src="admin.js"></script>
+</head>
+<body>
+<header>
+  <h1>Mixtape admin</h1>
+  <div id="session" hidden>
+    <label>From <input type="date" id="from"></label>
+    <label>To <input type="date" id="to"></label>
+    <span id="me"></span>
+    <button type="button" id="signout">Sign out</button>
+  </div>
+</header>
+
+<section id="signin-view">
+  <p>Sign in with the admin Google account.</p>
+  <div id="signin"></div>
+  <button type="button" id="dev-signin" hidden>Sign in (local development)</button>
+  <p id="signin-error" class="err" role="alert"></p>
+</section>
+
+<section id="app" hidden>
+  <nav id="tabs" aria-label="Sections">
+    <button type="button" data-tab="overview">Overview</button>
+    <button type="button" data-tab="visitors">Visitors</button>
+    <button type="button" data-tab="activity">Activity log</button>
+    <button type="button" data-tab="songs">Songs</button>
+    <button type="button" data-tab="uploads">Uploads</button>
+    <button type="button" data-tab="upload">Upload songs</button>
+    <button type="button" data-tab="errors">Errors</button>
+    <button type="button" data-tab="access">Admin access</button>
+  </nav>
+  <main id="view" aria-live="polite"></main>
+</section>
+<p id="status" role="status"></p>
+</body>
+</html>

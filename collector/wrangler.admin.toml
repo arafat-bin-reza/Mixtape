@@ -1,0 +1,27 @@
+# mixtape-admin: the admin console (plan.md Part 3). Same account and D1 database as mixtape-audit (wrangler.toml).
+# Deploy with: npm run deploy:admin    Local: npm run dev:admin (see collector/README.md)
+name = "mixtape-admin"
+main = "src/admin-worker.js"
+compatibility_date = "2026-01-01"
+account_id = "3f115df566d59e21e801998777e5fbfe"
+workers_dev = true
+
+[vars]
+# The OAuth client id is public by design. Paste the "Web application" client id from the Google Cloud console here.
+GOOGLE_CLIENT_ID = ""
+
+# Secrets are never written here. Set them with:
+#   npx wrangler secret put ADMIN_EMAILS -c wrangler.admin.toml     (comma-separated Google addresses)
+#   npx wrangler secret put SESSION_SECRET -c wrangler.admin.toml   (32+ random bytes)
+#   npx wrangler secret put CLOUDINARY_URL -c wrangler.admin.toml   (cloudinary://<key>:<secret>@tivkdskh)
+# DEV_EMAIL is for `wrangler dev` only (--var DEV_EMAIL:<address>); never set it here.
+
+[assets]
+directory = "admin"
+binding = "ASSETS"
+run_worker_first = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mixtape-audit"
+database_id = "357a1de4-1216-4430-b496-c525ddbe683a"

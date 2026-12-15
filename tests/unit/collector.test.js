@@ -62,3 +62,9 @@ test("toCsv quotes cells and defuses spreadsheet formulas", () => {
   assert.equal(toCsv([]), "");
   assert.equal(toCsv([{ a: 'say "hi", ok', b: "=SUM(A1)", c: -5, d: null }]), 'a,b,c,d\r\n"say ""hi"", ok",\'=SUM(A1),-5,\r\n');
 });
+
+test("host survives on play_start and play_end", () => {
+  assert.equal(clean(ev({ type: "play_start", host: "cloudinary" })).fields.host, "cloudinary");
+  assert.equal(clean(ev({ type: "play_end", host: "pages", listenedSec: 3 })).fields.host, "pages");
+  assert.equal("host" in clean(ev({ type: "track_add", host: "pages" })).fields, false);
+});

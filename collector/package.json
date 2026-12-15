@@ -6,7 +6,9 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "schema:local": "wrangler d1 execute mixtape-audit --local --file schema.sql",
-    "schema:remote": "wrangler d1 execute mixtape-audit --remote --file schema.sql"
+    "schema:remote": "wrangler d1 execute mixtape-audit --remote --file schema.sql",
+    "dev:admin": "wrangler dev -c wrangler.admin.toml --port 8788",
+    "deploy:admin": "wrangler deploy -c wrangler.admin.toml"
   },
   "devDependencies": { "wrangler": "^4.0.0" }
 }
